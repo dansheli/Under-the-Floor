@@ -1,0 +1,297 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Underground
+{
+    public class DepthLightingController : MonoBehaviour
+    {
+        [Header("References")]
+        [SerializeField] private Light mainLight;
+        [SerializeField] private Camera mainCamera;
+
+        [Header("Transition Settings")]
+        [SerializeField] private float transitionSpeed = 2f;
+        [SerializeField] private bool smoothTransitions = true;
+
+        [Header("Surface Lighting (Depth 0)")]
+        [SerializeField] private Color surfaceAmbientColor = new Color(0.8f, 0.75f, 0.7f);
+        [SerializeField] private Color surfaceFogColor = new Color(0.5f, 0.5f, 0.55f);
+        [SerializeField] private float surfaceFogDensity = 0.005f;
+        [SerializeField] private float surfaceLightIntensity = 1f;
+
+        [Header("Deep Underground Lighting (Max Depth)")]
+        [SerializeField] private Color deepAmbientColor = new Color(0.1f, 0.05f, 0.15f);
+        [SerializeField] private Color deepFogColor = new Color(0.02f, 0.01f, 0.05f);
+        [SerializeField] private float deepFogDensity = 0.08f;
+        [SerializeField] private float deepLightIntensity = 0.15f;
+
+        [Header("Current State (Debug)")]
+        [SerializeField] private Color currentAmbientColor;
+        [SerializeField] private Color currentFogColor;
+        [SerializeField] private float currentFogDensity;
+        [SerializeField] private float currentLightIntensity;
+
+        public static DepthLightingController Instance { get; private set; }
+
+        private DepthManager depthManager;
+        private UndergroundLayerManager layerManager;
+
+        private Color targetAmbientColor;
+        private Color targetFogColor;
+        private float targetFogDensity;
+        private float targetLightIntensity;
+
+        private void Awake()
+        {
+            if (Instance == null)
+            {
+                Instance = this;
+            }
+            else
+            {
+                Destroy(gameObject);
+                return;
+            }
+
+            // Get references if not set
+            if (mainLight == null)
+            {
+                mainLight = FindObjectOfType<Light>();
+            }
+
+            if (mainCamera == null)
+            {
+                mainCamera = Camera.main;
+            }
+        }
+
+        private void Start()
+        {
+            depthManager = DepthManager.Instance;
+            layerManager = UndergroundLayerManager.Instance;
+
+            // Initialize with surface values
+            currentAmbientColor = surfaceAmbientColor;
+            currentFogColor = surfaceFogColor;
+            currentFogDensity = surfaceFogDensity;
+            currentLightIntensity = surfaceLightIntensity;
+
+            targetAmbientColor = currentAmbientColor;
+            targetFogColor = currentFogColor;
+            targetFogDensity = currentFogDensity;
+            targetLightIntensity = currentLightIntensity;
+
+            ApplyLighting();
+
+            // Subscribe to depth changes
+            if (depthManager != null)
+            {
+                depthManager.OnDepthChanged.AddListener(OnDepthChanged);
+            }
+
+            // Subscribe to layer changes for more precise control
+            if (layerManager != null)
+            {
+                layerManager.OnLayerEntered.AddListener(OnLayerEntered);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (depthManager != null)
+            {
+                depthManager.OnDepthChanged.RemoveListener(OnDepthChanged);
+            }
+
+            if (layerManager != null)
+            {
+                layerManager.OnLayerEntered.RemoveListener(OnLayerEntered);
+            }
+        }
+
+        private void Update()
+        {
+            if (smoothTransitions)
+            {
+                LerpToTargetLighting();
+            }
+        }
+
+        private void OnDepthChanged(float newDepth)
+        {
+            UpdateLightingForDepth(newDepth);
+        }
+
+        private void OnLayerEntered(UndergroundLayer layer)
+        {
+            // Use layer-specific settings if available
+            if (layer != null)
+            {
+                targetAmbientColor = layer.ambientColor;
+                targetFogColor = layer.fogColor;
+                targetFogDensity = layer.fogDensity;
+                targetLightIntensity = layer.lightIntensity;
+
+                if (!smoothTransitions)
+                {
+                    ApplyTargetLighting();
+                }
+            }
+        }
+
+        private void UpdateLightingForDepth(float depth)
+        {
+            float maxDepth = depthManager?.MaxDepth ?? 100f;
+            float t = Mathf.Clamp01(depth / maxDepth);
+
+            // If we have a layer manager, use its settings
+            if (layerManager != null && layerManager.CurrentLayer != null)
+            {
+                var settings = layerManager.GetCurrentVisualSettings();
+                targetAmbientColor = settings.ambientColor;
+                targetFogColor = settings.fogColor;
+                targetFogDensity = settings.fogDensity;
+                targetLightIntensity = settings.lightIntensity;
+            }
+            else
+            {
+                // Fallback: interpolate between surface and deep based on depth
+                targetAmbientColor = Color.Lerp(surfaceAmbientColor, deepAmbientColor, t);
+                targetFogColor = Color.Lerp(surfaceFogColor, deepFogColor, t);
+                targetFogDensity = Mathf.Lerp(surfaceFogDensity, deepFogDensity, t);
+                targetLightIntensity = Mathf.Lerp(surfaceLightIntensity, deepLightIntensity, t);
+            }
+
+            if (!smoothTransitions)
+            {
+                ApplyTargetLighting();
+            }
+        }
+
+        private void LerpToTargetLighting()
+        {
+            float lerpFactor = Time.deltaTime * transitionSpeed;
+
+            currentAmbientColor = Color.Lerp(currentAmbientColor, targetAmbientColor, lerpFactor);
+            currentFogColor = Color.Lerp(currentFogColor, targetFogColor, lerpFactor);
+            currentFogDensity = Mathf.Lerp(currentFogDensity, targetFogDensity, lerpFactor);
+            currentLightIntensity = Mathf.Lerp(currentLightIntensity, targetLightIntensity, lerpFactor);
+
+            ApplyLighting();
+        }
+
+        private void ApplyTargetLighting()
+        {
+            currentAmbientColor = targetAmbientColor;
+            currentFogColor = targetFogColor;
+            currentFogDensity = targetFogDensity;
+            currentLightIntensity = targetLightIntensity;
+
+            ApplyLighting();
+        }
+
+        private void ApplyLighting()
+        {
+            // Apply ambient color
+            RenderSettings.ambientLight = currentAmbientColor;
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
+
+            // Apply fog settings
+            RenderSettings.fog = true;
+            RenderSettings.fogMode = FogMode.Exponential;
+            RenderSettings.fogColor = currentFogColor;
+            RenderSettings.fogDensity = currentFogDensity;
+
+            // Apply main light intensity
+            if (mainLight != null)
+            {
+                mainLight.intensity = currentLightIntensity;
+                mainLight.color = Color.Lerp(Color.white, currentAmbientColor, 0.3f);
+            }
+
+            // Apply camera background color (for areas without skybox)
+            if (mainCamera != null)
+            {
+                mainCamera.backgroundColor = currentFogColor;
+            }
+        }
+
+        /// <summary>
+        /// Force set lighting to specific values immediately.
+        /// </summary>
+        public void SetLightingImmediate(Color ambientColor, Color fogColor, float fogDensity, float lightIntensity)
+        {
+            targetAmbientColor = ambientColor;
+            targetFogColor = fogColor;
+            targetFogDensity = fogDensity;
+            targetLightIntensity = lightIntensity;
+
+            ApplyTargetLighting();
+        }
+
+        /// <summary>
+        /// Reset lighting to surface values.
+        /// </summary>
+        public void ResetToSurface()
+        {
+            targetAmbientColor = surfaceAmbientColor;
+            targetFogColor = surfaceFogColor;
+            targetFogDensity = surfaceFogDensity;
+            targetLightIntensity = surfaceLightIntensity;
+
+            if (!smoothTransitions)
+            {
+                ApplyTargetLighting();
+            }
+        }
+
+        /// <summary>
+        /// Get normalized darkness level (0 = surface, 1 = max depth).
+        /// </summary>
+        public float GetDarknessLevel()
+        {
+            if (depthManager == null) return 0f;
+            return depthManager.DepthProgress;
+        }
+
+        /// <summary>
+        /// Trigger a flash effect (for discoveries, etc.).
+        /// </summary>
+        public void FlashLight(Color flashColor, float duration = 0.5f)
+        {
+            StartCoroutine(DoFlash(flashColor, duration));
+        }
+
+        private System.Collections.IEnumerator DoFlash(Color flashColor, float duration)
+        {
+            Color originalAmbient = currentAmbientColor;
+            float originalIntensity = currentLightIntensity;
+
+            // Flash to bright
+            currentAmbientColor = flashColor;
+            currentLightIntensity = 1.5f;
+            ApplyLighting();
+
+            yield return new WaitForSeconds(duration * 0.3f);
+
+            // Return to normal over time
+            float elapsed = 0f;
+            float returnTime = duration * 0.7f;
+
+            while (elapsed < returnTime)
+            {
+                elapsed += Time.deltaTime;
+                float t = elapsed / returnTime;
+
+                currentAmbientColor = Color.Lerp(flashColor, targetAmbientColor, t);
+                currentLightIntensity = Mathf.Lerp(1.5f, targetLightIntensity, t);
+                ApplyLighting();
+
+                yield return null;
+            }
+
+            currentAmbientColor = targetAmbientColor;
+            currentLightIntensity = targetLightIntensity;
+        }
+    }
+}

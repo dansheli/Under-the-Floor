@@ -1,0 +1,25 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: bd92fbde47fa1b34fba36ce6396ae489, type: 3}
+  m_Name: L1_SmallSoilRoom
+  m_EditorClassIdentifier: 
+  roomId: L1_SmallSoilRoom
+  displayName: Soft Soil Pocket
+  roomPrefab: {fileID: 6589305388006730341, guid: 8eee53d8f5cab3742aca923440df523c,
+    type: 3}
+  minLayerIndex: 1
+  maxLayerIndex: 1
+  spawnWeight: 1
+  sizeApproximation: {x: 6, y: 4, z: 6}
+  preferredMinRadiusFromShaft: 5
+  preferredMaxRadiusFromShaft: 10
+  allowMultipleInstancesPerLayer: 0

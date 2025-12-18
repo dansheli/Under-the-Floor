@@ -1,0 +1,417 @@
+using UnityEngine;
+using System.Collections;
+using System.Collections.Generic;
+
+namespace UnderTheFloor.FX
+{
+    public class DigFXManager : MonoBehaviour
+    {
+        [Header("Particle Prefabs")]
+        [SerializeField] private GameObject dirtParticlesPrefab;
+        [SerializeField] private GameObject clayParticlesPrefab;
+        [SerializeField] private GameObject rockParticlesPrefab;
+        [SerializeField] private GameObject sparkParticlesPrefab;
+
+        [Header("Decal Prefabs")]
+        [SerializeField] private GameObject digMarkDecalPrefab;
+
+        [Header("Impact Settings")]
+        [SerializeField] private float particleDuration = 2f;
+        [SerializeField] private int particleCount = 20;
+        [SerializeField] private float decalLifetime = 10f;
+
+        [Header("Screen Shake")]
+        [SerializeField] private bool enableScreenShake = true;
+        [SerializeField] private float shakeIntensity = 0.1f;
+        [SerializeField] private float shakeDuration = 0.15f;
+
+        [Header("Audio")]
+        [SerializeField] private AudioSource audioSource;
+        [SerializeField] private AudioClip[] dirtDigSounds;
+        [SerializeField] private AudioClip[] clayDigSounds;
+        [SerializeField] private AudioClip[] rockDigSounds;
+        [SerializeField] private AudioClip[] metalHitSounds;
+        [SerializeField] private float volumeVariation = 0.1f;
+        [SerializeField] private float pitchVariation = 0.15f;
+
+        [Header("Layer Colors")]
+        [SerializeField] private Color dirtColor = new Color(0.45f, 0.3f, 0.15f);
+        [SerializeField] private Color clayColor = new Color(0.6f, 0.45f, 0.3f);
+        [SerializeField] private Color rockColor = new Color(0.4f, 0.4f, 0.4f);
+        [SerializeField] private Color metalColor = new Color(0.5f, 0.5f, 0.55f);
+
+        public static DigFXManager Instance { get; private set; }
+
+        // Object pools
+        private Queue<GameObject> particlePool = new Queue<GameObject>();
+        private Queue<GameObject> decalPool = new Queue<GameObject>();
+        private const int POOL_SIZE = 20;
+
+        private Camera mainCamera;
+        private Vector3 originalCameraPos;
+        private Coroutine shakeCoroutine;
+
+        private void Awake()
+        {
+            if (Instance == null)
+            {
+                Instance = this;
+            }
+            else
+            {
+                Destroy(gameObject);
+                return;
+            }
+
+            if (audioSource == null)
+            {
+                audioSource = gameObject.AddComponent<AudioSource>();
+                audioSource.playOnAwake = false;
+                audioSource.spatialBlend = 1f; // 3D sound
+            }
+
+            mainCamera = Camera.main;
+            InitializePools();
+        }
+
+        private void Start()
+        {
+            // Subscribe to dig events
+            GameEvents.OnTileDug += OnTileDug;
+        }
+
+        private void OnDestroy()
+        {
+            GameEvents.OnTileDug -= OnTileDug;
+        }
+
+        private void InitializePools()
+        {
+            // Pre-create particle systems
+            for (int i = 0; i < POOL_SIZE; i++)
+            {
+                GameObject particles = CreateDefaultParticleSystem();
+                particles.SetActive(false);
+                particlePool.Enqueue(particles);
+            }
+        }
+
+        private GameObject CreateDefaultParticleSystem()
+        {
+            GameObject obj = new GameObject("DigParticles");
+            obj.transform.parent = transform;
+
+            ParticleSystem ps = obj.AddComponent<ParticleSystem>();
+
+            // Stop the particle system before modifying duration
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+            var main = ps.main;
+            main.duration = particleDuration;
+            main.loop = false;
+            main.startLifetime = 1f;
+            main.startSpeed = 3f;
+            main.startSize = 0.1f;
+            main.gravityModifier = 1f;
+            main.maxParticles = 50;
+            main.playOnAwake = false;
+
+            var emission = ps.emission;
+            emission.enabled = true;
+            emission.SetBursts(new ParticleSystem.Burst[] {
+                new ParticleSystem.Burst(0f, (short)particleCount)
+            });
+
+            var shape = ps.shape;
+            shape.shapeType = ParticleSystemShapeType.Cone;
+            shape.angle = 30f;
+            shape.radius = 0.1f;
+
+            var colorOverLifetime = ps.colorOverLifetime;
+            colorOverLifetime.enabled = true;
+            Gradient gradient = new Gradient();
+            gradient.SetKeys(
+                new GradientColorKey[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) },
+                new GradientAlphaKey[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(0f, 1f) }
+            );
+            colorOverLifetime.color = gradient;
+
+            var sizeOverLifetime = ps.sizeOverLifetime;
+            sizeOverLifetime.enabled = true;
+            sizeOverLifetime.size = new ParticleSystem.MinMaxCurve(1f, 0f);
+
+            // Add renderer
+            var renderer = obj.GetComponent<ParticleSystemRenderer>();
+            renderer.material = new Material(Shader.Find("Particles/Standard Unlit"));
+
+            return obj;
+        }
+
+        private void OnTileDug(Vector3 position, int layerIndex)
+        {
+            PlayDigEffect(position, layerIndex);
+        }
+
+        public void PlayDigEffect(Vector3 position, int layerIndex)
+        {
+            // Spawn particles
+            SpawnParticles(position, layerIndex);
+
+            // Play sound
+            PlayDigSound(position, layerIndex);
+
+            // Screen shake
+            if (enableScreenShake)
+            {
+                TriggerScreenShake();
+            }
+
+            // Spawn decal
+            SpawnDigDecal(position, layerIndex);
+        }
+
+        private void SpawnParticles(Vector3 position, int layerIndex)
+        {
+            GameObject particleObj;
+
+            // Try to get from pool
+            if (particlePool.Count > 0)
+            {
+                particleObj = particlePool.Dequeue();
+                particleObj.SetActive(true);
+            }
+            else
+            {
+                particleObj = CreateDefaultParticleSystem();
+            }
+
+            particleObj.transform.position = position;
+            particleObj.transform.rotation = Quaternion.LookRotation(Vector3.up);
+
+            // Set color based on layer
+            ParticleSystem ps = particleObj.GetComponent<ParticleSystem>();
+            if (ps != null)
+            {
+                var main = ps.main;
+                main.startColor = GetLayerColor(layerIndex);
+                ps.Play();
+            }
+
+            // Return to pool after duration
+            StartCoroutine(ReturnToPool(particleObj, particleDuration));
+        }
+
+        private IEnumerator ReturnToPool(GameObject obj, float delay)
+        {
+            yield return new WaitForSeconds(delay);
+
+            if (obj != null)
+            {
+                obj.SetActive(false);
+                particlePool.Enqueue(obj);
+            }
+        }
+
+        private void PlayDigSound(Vector3 position, int layerIndex)
+        {
+            AudioClip[] clips = layerIndex switch
+            {
+                1 => dirtDigSounds,
+                2 => clayDigSounds,
+                3 => rockDigSounds,
+                4 => metalHitSounds,
+                _ => dirtDigSounds
+            };
+
+            if (clips == null || clips.Length == 0) return;
+
+            AudioClip clip = clips[Random.Range(0, clips.Length)];
+            if (clip == null) return;
+
+            // Position audio source
+            audioSource.transform.position = position;
+
+            // Apply variation
+            float volume = 1f + Random.Range(-volumeVariation, volumeVariation);
+            float pitch = 1f + Random.Range(-pitchVariation, pitchVariation);
+
+            audioSource.pitch = pitch;
+            audioSource.PlayOneShot(clip, volume);
+        }
+
+        private void SpawnDigDecal(Vector3 position, int layerIndex)
+        {
+            if (digMarkDecalPrefab == null) return;
+
+            GameObject decal;
+            if (decalPool.Count > 0)
+            {
+                decal = decalPool.Dequeue();
+                decal.SetActive(true);
+            }
+            else
+            {
+                decal = Instantiate(digMarkDecalPrefab, transform);
+            }
+
+            decal.transform.position = position + Vector3.up * 0.01f;
+            decal.transform.rotation = Quaternion.Euler(90f, Random.Range(0f, 360f), 0f);
+            decal.transform.localScale = Vector3.one * Random.Range(0.8f, 1.2f);
+
+            // Fade out and return to pool
+            StartCoroutine(FadeDecal(decal, decalLifetime));
+        }
+
+        private IEnumerator FadeDecal(GameObject decal, float lifetime)
+        {
+            yield return new WaitForSeconds(lifetime * 0.8f);
+
+            // Fade out over remaining time
+            float fadeTime = lifetime * 0.2f;
+            float elapsed = 0f;
+
+            Renderer renderer = decal.GetComponent<Renderer>();
+            if (renderer != null)
+            {
+                Color startColor = renderer.material.color;
+                Color endColor = new Color(startColor.r, startColor.g, startColor.b, 0f);
+
+                while (elapsed < fadeTime)
+                {
+                    elapsed += Time.deltaTime;
+                    float t = elapsed / fadeTime;
+                    renderer.material.color = Color.Lerp(startColor, endColor, t);
+                    yield return null;
+                }
+            }
+
+            decal.SetActive(false);
+            decalPool.Enqueue(decal);
+        }
+
+        public void TriggerScreenShake()
+        {
+            if (mainCamera == null) return;
+
+            if (shakeCoroutine != null)
+            {
+                StopCoroutine(shakeCoroutine);
+            }
+
+            shakeCoroutine = StartCoroutine(ScreenShakeCoroutine());
+        }
+
+        private IEnumerator ScreenShakeCoroutine()
+        {
+            if (mainCamera == null) yield break;
+
+            originalCameraPos = mainCamera.transform.localPosition;
+            float elapsed = 0f;
+
+            while (elapsed < shakeDuration)
+            {
+                elapsed += Time.deltaTime;
+                float strength = shakeIntensity * (1f - (elapsed / shakeDuration));
+
+                float x = Random.Range(-strength, strength);
+                float y = Random.Range(-strength, strength);
+
+                mainCamera.transform.localPosition = originalCameraPos + new Vector3(x, y, 0f);
+                yield return null;
+            }
+
+            mainCamera.transform.localPosition = originalCameraPos;
+            shakeCoroutine = null;
+        }
+
+        private Color GetLayerColor(int layerIndex)
+        {
+            return layerIndex switch
+            {
+                1 => dirtColor,
+                2 => clayColor,
+                3 => rockColor,
+                4 => metalColor,
+                _ => dirtColor
+            };
+        }
+
+        public void PlaySparkEffect(Vector3 position)
+        {
+            if (sparkParticlesPrefab != null)
+            {
+                GameObject sparks = Instantiate(sparkParticlesPrefab, position, Quaternion.identity);
+                Destroy(sparks, 2f);
+            }
+            else
+            {
+                // Create basic spark effect
+                GameObject sparkObj = CreateDefaultParticleSystem();
+                sparkObj.transform.position = position;
+
+                ParticleSystem ps = sparkObj.GetComponent<ParticleSystem>();
+                if (ps != null)
+                {
+                    var main = ps.main;
+                    main.startColor = new Color(1f, 0.8f, 0.3f);
+                    main.startSpeed = 5f;
+                    main.startSize = 0.05f;
+                    ps.Play();
+                }
+
+                StartCoroutine(ReturnToPool(sparkObj, 1f));
+            }
+
+            // Play spark sound
+            if (metalHitSounds != null && metalHitSounds.Length > 0)
+            {
+                AudioClip clip = metalHitSounds[Random.Range(0, metalHitSounds.Length)];
+                audioSource.PlayOneShot(clip, 0.7f);
+            }
+        }
+
+        public void PlayBlockedEffect(Vector3 position)
+        {
+            // Visual indicator that digging is blocked
+            PlaySparkEffect(position);
+
+            // Extra screen shake
+            if (enableScreenShake)
+            {
+                StartCoroutine(BlockedShakeCoroutine());
+            }
+        }
+
+        private IEnumerator BlockedShakeCoroutine()
+        {
+            if (mainCamera == null) yield break;
+
+            Vector3 startPos = mainCamera.transform.localPosition;
+            float elapsed = 0f;
+            float duration = 0.2f;
+            float intensity = shakeIntensity * 1.5f;
+
+            while (elapsed < duration)
+            {
+                elapsed += Time.deltaTime;
+                float strength = intensity * Mathf.Sin((elapsed / duration) * Mathf.PI);
+
+                float x = Mathf.Sin(elapsed * 50f) * strength;
+                mainCamera.transform.localPosition = startPos + new Vector3(x, 0f, 0f);
+                yield return null;
+            }
+
+            mainCamera.transform.localPosition = startPos;
+        }
+
+        public void SetScreenShakeEnabled(bool enabled)
+        {
+            enableScreenShake = enabled;
+        }
+
+        public void SetScreenShakeIntensity(float intensity)
+        {
+            shakeIntensity = Mathf.Clamp(intensity, 0f, 1f);
+        }
+    }
+}

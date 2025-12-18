@@ -1,0 +1,441 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Digging.VoxelTerrain
+{
+    /// <summary>
+    /// 3D grid of density values representing the diggable soil volume.
+    /// Each voxel stores a density value from 0 (empty/air) to 1 (fully solid).
+    /// The Marching Cubes algorithm uses this to generate smooth mesh surfaces.
+    /// </summary>
+    public class VoxelGrid
+    {
+        // Grid dimensions (number of voxels in each axis)
+        public int SizeX { get; private set; }
+        public int SizeY { get; private set; }
+        public int SizeZ { get; private set; }
+
+        // World-space size of a single voxel
+        public float VoxelSize { get; private set; }
+
+        // World-space origin (corner) of the grid
+        public Vector3 Origin { get; private set; }
+
+        // 3D array of density values [x, y, z]
+        // 0 = empty (air), 1 = solid (soil)
+        // Values between 0-1 represent partial fill for smooth surfaces
+        private float[,,] densities;
+
+        // Track which regions have been modified (for chunk-based updates)
+        private bool[,,] dirtyChunks;
+        public int ChunkSize { get; private set; } = 8; // Voxels per chunk
+        private int chunksX, chunksY, chunksZ;
+
+        // Stats
+        public int TotalVoxels => SizeX * SizeY * SizeZ;
+        public int ModifiedCount { get; private set; } = 0;
+
+        /// <summary>
+        /// Create a new voxel grid.
+        /// </summary>
+        /// <param name="sizeX">Number of voxels in X dimension.</param>
+        /// <param name="sizeY">Number of voxels in Y dimension (depth).</param>
+        /// <param name="sizeZ">Number of voxels in Z dimension.</param>
+        /// <param name="voxelSize">World-space size of each voxel.</param>
+        /// <param name="origin">World-space origin (bottom corner) of the grid.</param>
+        public VoxelGrid(int sizeX, int sizeY, int sizeZ, float voxelSize, Vector3 origin)
+        {
+            SizeX = sizeX;
+            SizeY = sizeY;
+            SizeZ = sizeZ;
+            VoxelSize = voxelSize;
+            Origin = origin;
+
+            densities = new float[sizeX, sizeY, sizeZ];
+
+            // Calculate chunk counts
+            chunksX = Mathf.CeilToInt((float)sizeX / ChunkSize);
+            chunksY = Mathf.CeilToInt((float)sizeY / ChunkSize);
+            chunksZ = Mathf.CeilToInt((float)sizeZ / ChunkSize);
+            dirtyChunks = new bool[chunksX, chunksY, chunksZ];
+
+            Debug.Log($"[VoxelGrid] Created: {sizeX}x{sizeY}x{sizeZ} voxels, voxelSize={voxelSize}, chunks={chunksX}x{chunksY}x{chunksZ}");
+        }
+
+        /// <summary>
+        /// Initialize the grid as fully solid.
+        /// </summary>
+        public void FillSolid()
+        {
+            for (int x = 0; x < SizeX; x++)
+            {
+                for (int y = 0; y < SizeY; y++)
+                {
+                    for (int z = 0; z < SizeZ; z++)
+                    {
+                        densities[x, y, z] = 1f;
+                    }
+                }
+            }
+            MarkAllChunksDirty();
+            Debug.Log($"[VoxelGrid] Filled solid: {TotalVoxels} voxels");
+        }
+
+        /// <summary>
+        /// Initialize with a cylindrical solid shape (for the dig shaft).
+        /// </summary>
+        /// <param name="radius">Radius of the cylinder in world units.</param>
+        /// <param name="topY">Y position of the top of the cylinder (world space).</param>
+        public void FillCylinder(float radius, float topY)
+        {
+            Vector3 center = new Vector3(
+                Origin.x + (SizeX * VoxelSize) / 2f,
+                0, // Will check per-voxel
+                Origin.z + (SizeZ * VoxelSize) / 2f
+            );
+
+            int solidCount = 0;
+
+            for (int x = 0; x < SizeX; x++)
+            {
+                for (int y = 0; y < SizeY; y++)
+                {
+                    for (int z = 0; z < SizeZ; z++)
+                    {
+                        Vector3 worldPos = GridToWorld(x, y, z);
+
+                        // Only fill below the top surface
+                        if (worldPos.y > topY)
+                        {
+                            densities[x, y, z] = 0f;
+                            continue;
+                        }
+
+                        // Check if within cylinder radius (XZ distance from center)
+                        float dx = worldPos.x - center.x;
+                        float dz = worldPos.z - center.z;
+                        float distFromCenter = Mathf.Sqrt(dx * dx + dz * dz);
+
+                        if (distFromCenter <= radius)
+                        {
+                            // Inside cylinder - solid with smooth edge
+                            float edgeDist = radius - distFromCenter;
+                            float density = Mathf.Clamp01(edgeDist / VoxelSize);
+                            densities[x, y, z] = density;
+                            if (density > 0.5f) solidCount++;
+                        }
+                        else
+                        {
+                            densities[x, y, z] = 0f;
+                        }
+                    }
+                }
+            }
+
+            MarkAllChunksDirty();
+            Debug.Log($"[VoxelGrid] Filled cylinder: radius={radius}, topY={topY}, solidVoxels~={solidCount}");
+        }
+
+        /// <summary>
+        /// Get the density value at a grid position.
+        /// </summary>
+        public float GetDensity(int x, int y, int z)
+        {
+            if (x < 0 || x >= SizeX || y < 0 || y >= SizeY || z < 0 || z >= SizeZ)
+            {
+                return 0f; // Outside bounds = empty
+            }
+            return densities[x, y, z];
+        }
+
+        /// <summary>
+        /// Set the density value at a grid position.
+        /// </summary>
+        public void SetDensity(int x, int y, int z, float value)
+        {
+            if (x < 0 || x >= SizeX || y < 0 || y >= SizeY || z < 0 || z >= SizeZ)
+            {
+                return;
+            }
+
+            float oldValue = densities[x, y, z];
+            densities[x, y, z] = Mathf.Clamp01(value);
+
+            if (Mathf.Abs(oldValue - value) > 0.001f)
+            {
+                MarkChunkDirty(x, y, z);
+                ModifiedCount++;
+            }
+        }
+
+        /// <summary>
+        /// Convert grid coordinates to world position.
+        /// </summary>
+        public Vector3 GridToWorld(int x, int y, int z)
+        {
+            return Origin + new Vector3(
+                (x + 0.5f) * VoxelSize,
+                (y + 0.5f) * VoxelSize,
+                (z + 0.5f) * VoxelSize
+            );
+        }
+
+        /// <summary>
+        /// Convert grid coordinates to world position (corner, not center).
+        /// </summary>
+        public Vector3 GridToWorldCorner(int x, int y, int z)
+        {
+            return Origin + new Vector3(
+                x * VoxelSize,
+                y * VoxelSize,
+                z * VoxelSize
+            );
+        }
+
+        /// <summary>
+        /// Convert world position to grid coordinates.
+        /// </summary>
+        public Vector3Int WorldToGrid(Vector3 worldPos)
+        {
+            Vector3 local = worldPos - Origin;
+            return new Vector3Int(
+                Mathf.FloorToInt(local.x / VoxelSize),
+                Mathf.FloorToInt(local.y / VoxelSize),
+                Mathf.FloorToInt(local.z / VoxelSize)
+            );
+        }
+
+        /// <summary>
+        /// Get density at a world position (with trilinear interpolation).
+        /// </summary>
+        public float GetDensityAtWorld(Vector3 worldPos)
+        {
+            Vector3 local = (worldPos - Origin) / VoxelSize;
+
+            int x0 = Mathf.FloorToInt(local.x);
+            int y0 = Mathf.FloorToInt(local.y);
+            int z0 = Mathf.FloorToInt(local.z);
+
+            float fx = local.x - x0;
+            float fy = local.y - y0;
+            float fz = local.z - z0;
+
+            // Trilinear interpolation
+            float d000 = GetDensity(x0, y0, z0);
+            float d100 = GetDensity(x0 + 1, y0, z0);
+            float d010 = GetDensity(x0, y0 + 1, z0);
+            float d110 = GetDensity(x0 + 1, y0 + 1, z0);
+            float d001 = GetDensity(x0, y0, z0 + 1);
+            float d101 = GetDensity(x0 + 1, y0, z0 + 1);
+            float d011 = GetDensity(x0, y0 + 1, z0 + 1);
+            float d111 = GetDensity(x0 + 1, y0 + 1, z0 + 1);
+
+            float dx00 = Mathf.Lerp(d000, d100, fx);
+            float dx10 = Mathf.Lerp(d010, d110, fx);
+            float dx01 = Mathf.Lerp(d001, d101, fx);
+            float dx11 = Mathf.Lerp(d011, d111, fx);
+
+            float dxy0 = Mathf.Lerp(dx00, dx10, fy);
+            float dxy1 = Mathf.Lerp(dx01, dx11, fy);
+
+            return Mathf.Lerp(dxy0, dxy1, fz);
+        }
+
+        /// <summary>
+        /// Apply a spherical dig at a world position (isotropic - same in all directions).
+        /// Removes material within the sphere radius.
+        /// </summary>
+        /// <param name="worldCenter">Center of the dig sphere in world space.</param>
+        /// <param name="radius">Radius of the dig sphere.</param>
+        /// <param name="power">Dig power (affects how much density is removed).</param>
+        /// <returns>Number of voxels modified.</returns>
+        public int DigSphere(Vector3 worldCenter, float radius, float power = 1f)
+        {
+            // Default to isotropic (verticalInfluence = 1.0)
+            return DigSphere(worldCenter, radius, power, 1f);
+        }
+
+        /// <summary>
+        /// Apply an anisotropic dig at a world position.
+        /// When verticalInfluence < 1, the brush is "squashed" vertically, creating more tunnel-like digs.
+        /// When verticalInfluence > 1, the brush is stretched vertically, creating more bowl-like digs.
+        /// </summary>
+        /// <param name="worldCenter">Center of the dig in world space.</param>
+        /// <param name="radius">Radius of the dig brush.</param>
+        /// <param name="power">Dig power (affects how much density is removed).</param>
+        /// <param name="verticalInfluence">Scale factor for Y component. < 1 = tunnel-friendly, > 1 = bowl-like.</param>
+        /// <returns>Number of voxels modified.</returns>
+        public int DigSphere(Vector3 worldCenter, float radius, float power, float verticalInfluence)
+        {
+            // Calculate bounding box (account for vertical squash/stretch)
+            float effectiveYRadius = radius / Mathf.Max(verticalInfluence, 0.1f);
+            Vector3 boundsExtent = new Vector3(radius, effectiveYRadius, radius);
+
+            Vector3Int minGrid = WorldToGrid(worldCenter - boundsExtent);
+            Vector3Int maxGrid = WorldToGrid(worldCenter + boundsExtent);
+
+            // Clamp to grid bounds
+            minGrid.x = Mathf.Max(0, minGrid.x);
+            minGrid.y = Mathf.Max(0, minGrid.y);
+            minGrid.z = Mathf.Max(0, minGrid.z);
+            maxGrid.x = Mathf.Min(SizeX - 1, maxGrid.x);
+            maxGrid.y = Mathf.Min(SizeY - 1, maxGrid.y);
+            maxGrid.z = Mathf.Min(SizeZ - 1, maxGrid.z);
+
+            int modifiedCount = 0;
+            float radiusSq = radius * radius;
+
+            for (int x = minGrid.x; x <= maxGrid.x; x++)
+            {
+                for (int y = minGrid.y; y <= maxGrid.y; y++)
+                {
+                    for (int z = minGrid.z; z <= maxGrid.z; z++)
+                    {
+                        Vector3 voxelWorld = GridToWorld(x, y, z);
+
+                        // Anisotropic distance: scale Y component by verticalInfluence
+                        // When verticalInfluence < 1, Y distance is reduced, so more horizontal voxels are affected
+                        // This creates a "flatter" brush that digs more horizontally than vertically
+                        Vector3 local = voxelWorld - worldCenter;
+                        local.y *= verticalInfluence; // Scale Y distance
+
+                        float distSq = local.sqrMagnitude;
+
+                        if (distSq < radiusSq)
+                        {
+                            float dist = Mathf.Sqrt(distSq);
+                            // Smooth falloff at edges
+                            float falloff = 1f - Mathf.Clamp01(dist / radius);
+                            falloff = falloff * falloff; // Quadratic falloff for smoother edges
+
+                            float currentDensity = GetDensity(x, y, z);
+                            float reduction = falloff * power;
+                            float newDensity = Mathf.Max(0f, currentDensity - reduction);
+
+                            if (newDensity < currentDensity)
+                            {
+                                SetDensity(x, y, z, newDensity);
+                                modifiedCount++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Debug.Log($"[VoxelGrid] DigSphere: center={worldCenter}, radius={radius}, power={power}, verticalInfluence={verticalInfluence}, modified={modifiedCount}");
+            return modifiedCount;
+        }
+
+        /// <summary>
+        /// Check if a world position is inside the grid bounds.
+        /// </summary>
+        public bool IsInBounds(Vector3 worldPos)
+        {
+            Vector3Int grid = WorldToGrid(worldPos);
+            return grid.x >= 0 && grid.x < SizeX &&
+                   grid.y >= 0 && grid.y < SizeY &&
+                   grid.z >= 0 && grid.z < SizeZ;
+        }
+
+        /// <summary>
+        /// Get world-space bounds of the grid.
+        /// </summary>
+        public Bounds GetWorldBounds()
+        {
+            Vector3 size = new Vector3(SizeX * VoxelSize, SizeY * VoxelSize, SizeZ * VoxelSize);
+            Vector3 center = Origin + size / 2f;
+            return new Bounds(center, size);
+        }
+
+        #region Chunk Management
+
+        private void MarkChunkDirty(int voxelX, int voxelY, int voxelZ)
+        {
+            int cx = voxelX / ChunkSize;
+            int cy = voxelY / ChunkSize;
+            int cz = voxelZ / ChunkSize;
+
+            if (cx >= 0 && cx < chunksX && cy >= 0 && cy < chunksY && cz >= 0 && cz < chunksZ)
+            {
+                dirtyChunks[cx, cy, cz] = true;
+            }
+        }
+
+        public void MarkAllChunksDirty()
+        {
+            for (int x = 0; x < chunksX; x++)
+            {
+                for (int y = 0; y < chunksY; y++)
+                {
+                    for (int z = 0; z < chunksZ; z++)
+                    {
+                        dirtyChunks[x, y, z] = true;
+                    }
+                }
+            }
+        }
+
+        public bool IsChunkDirty(int cx, int cy, int cz)
+        {
+            if (cx < 0 || cx >= chunksX || cy < 0 || cy >= chunksY || cz < 0 || cz >= chunksZ)
+                return false;
+            return dirtyChunks[cx, cy, cz];
+        }
+
+        public void ClearChunkDirty(int cx, int cy, int cz)
+        {
+            if (cx >= 0 && cx < chunksX && cy >= 0 && cy < chunksY && cz >= 0 && cz < chunksZ)
+            {
+                dirtyChunks[cx, cy, cz] = false;
+            }
+        }
+
+        public void ClearAllDirtyFlags()
+        {
+            for (int x = 0; x < chunksX; x++)
+            {
+                for (int y = 0; y < chunksY; y++)
+                {
+                    for (int z = 0; z < chunksZ; z++)
+                    {
+                        dirtyChunks[x, y, z] = false;
+                    }
+                }
+            }
+        }
+
+        public Vector3Int GetChunkCount()
+        {
+            return new Vector3Int(chunksX, chunksY, chunksZ);
+        }
+
+        /// <summary>
+        /// Get the voxel range for a specific chunk.
+        /// </summary>
+        public (Vector3Int min, Vector3Int max) GetChunkVoxelRange(int cx, int cy, int cz)
+        {
+            Vector3Int min = new Vector3Int(
+                cx * ChunkSize,
+                cy * ChunkSize,
+                cz * ChunkSize
+            );
+            Vector3Int max = new Vector3Int(
+                Mathf.Min((cx + 1) * ChunkSize, SizeX),
+                Mathf.Min((cy + 1) * ChunkSize, SizeY),
+                Mathf.Min((cz + 1) * ChunkSize, SizeZ)
+            );
+            return (min, max);
+        }
+
+        #endregion
+
+        /// <summary>
+        /// Reset the grid to initial state.
+        /// </summary>
+        public void Reset()
+        {
+            System.Array.Clear(densities, 0, densities.Length);
+            ModifiedCount = 0;
+            MarkAllChunksDirty();
+        }
+    }
+}

@@ -1,0 +1,363 @@
+using UnityEngine;
+using UnderTheFloor.Digging;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// Sets up the vertical digging system: shaft walls and depth-based movement.
+    /// Attach to the Basement object. Runs automatically on Start.
+    /// </summary>
+    public class VerticalDiggingSetup : MonoBehaviour
+    {
+        [Header("Shaft Settings")]
+        [SerializeField] private float shaftRadius = 5.5f;
+        [SerializeField] private float shaftDepth = 50f;
+        [SerializeField] private int wallSegments = 8;
+        [SerializeField] private float wallThickness = 1f;
+        [SerializeField] private Color wallColor = new Color(0.25f, 0.18f, 0.12f);
+
+        [Header("Movement Settings")]
+        [SerializeField] private float worldUnitsPerMeter = 0.5f;
+        [SerializeField] private float smoothTime = 0.3f;
+        [SerializeField] private float maxDescentSpeed = 5f;
+
+        [Header("Options")]
+        [SerializeField] private bool setupOnStart = true;
+        [SerializeField] private bool showDebugLogs = true;
+
+        private GameObject _shaftRoot;
+        private DepthVerticalMover _verticalMover;
+        private bool _initialized = false;
+
+        private void Start()
+        {
+            if (setupOnStart)
+            {
+                // Delay to ensure other systems initialize first
+                Invoke(nameof(SetupVerticalDigging), 0.2f);
+            }
+        }
+
+        [ContextMenu("Setup Vertical Digging")]
+        public void SetupVerticalDigging()
+        {
+            if (_initialized)
+            {
+                Debug.Log("[VerticalDiggingSetup] Already initialized.");
+                return;
+            }
+
+            // Check if DigShaftRoot was already created by another script (e.g., BasementResizer)
+            GameObject existingShaft = GameObject.Find("DigShaftRoot");
+            if (existingShaft != null)
+            {
+                Debug.Log("[VerticalDiggingSetup] DigShaftRoot already exists (created by another script). Skipping shaft generation.");
+                _shaftRoot = existingShaft;
+                _initialized = true;
+                // Still setup the vertical mover if needed
+                SetupVerticalMover();
+                return;
+            }
+
+            Debug.Log("[VerticalDiggingSetup] ========== SETTING UP VERTICAL DIGGING ==========");
+
+            // Step 1: Generate the shaft
+            GenerateShaft();
+
+            // Step 2: Setup depth vertical mover
+            SetupVerticalMover();
+
+            _initialized = true;
+
+            Debug.Log("[VerticalDiggingSetup] ========== SETUP COMPLETE ==========");
+        }
+
+        private void GenerateShaft()
+        {
+            // Auto-detect center from DigSurfaceVisual
+            Vector2 shaftCenter = Vector2.zero;
+            float shaftTopY = -3.1f;
+
+            var digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+            if (digSurfaceVisual != null)
+            {
+                Vector3 pos = digSurfaceVisual.transform.position;
+                shaftCenter = new Vector2(pos.x, pos.z);
+
+                var deformer = digSurfaceVisual.GetComponent<DigSurfaceDeformer>();
+                if (deformer != null)
+                {
+                    float meshSize = deformer.GetMeshSize();
+                    shaftRadius = (meshSize / 2f) + 0.5f;
+                    if (showDebugLogs)
+                        Debug.Log($"[VerticalDiggingSetup] Detected dig area size: {meshSize}, using shaft radius: {shaftRadius}");
+                }
+            }
+
+            var basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor != null)
+            {
+                shaftTopY = basementFloor.transform.position.y - 0.1f;
+            }
+
+            // Create shaft root
+            _shaftRoot = new GameObject("DigShaftRoot");
+            _shaftRoot.transform.position = new Vector3(shaftCenter.x, shaftTopY, shaftCenter.y);
+            _shaftRoot.transform.SetParent(transform);
+
+            // Create wall material
+            Material wallMaterial = CreateWallMaterial();
+
+            // Generate wall segments in a circle
+            float angleStep = 360f / wallSegments;
+            float outerRadius = shaftRadius + wallThickness;
+
+            for (int i = 0; i < wallSegments; i++)
+            {
+                float angle1 = i * angleStep * Mathf.Deg2Rad;
+                float angle2 = (i + 1) * angleStep * Mathf.Deg2Rad;
+
+                Vector3 midpointInner = new Vector3(
+                    Mathf.Cos((angle1 + angle2) / 2f) * shaftRadius,
+                    0,
+                    Mathf.Sin((angle1 + angle2) / 2f) * shaftRadius
+                );
+
+                float segmentWidth = 2f * shaftRadius * Mathf.Sin(angleStep * Mathf.Deg2Rad / 2f);
+
+                CreateWallSegment(i, midpointInner, segmentWidth, wallMaterial);
+            }
+
+            // Create shaft floor at bottom
+            CreateShaftFloor(wallMaterial);
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[VerticalDiggingSetup] Created shaft:");
+                Debug.Log($"  - Center: ({shaftCenter.x}, {shaftTopY}, {shaftCenter.y})");
+                Debug.Log($"  - Radius: {shaftRadius}, Depth: {shaftDepth}");
+                Debug.Log($"  - Segments: {wallSegments}");
+            }
+        }
+
+        private void CreateWallSegment(int index, Vector3 midpointInner, float segmentWidth, Material material)
+        {
+            GameObject wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            wall.name = $"ShaftWall_{index}";
+            wall.transform.SetParent(_shaftRoot.transform);
+
+            // Position: centered on the wall segment, halfway down the shaft
+            wall.transform.localPosition = new Vector3(
+                midpointInner.x + (midpointInner.normalized.x * wallThickness / 2f),
+                -shaftDepth / 2f,
+                midpointInner.z + (midpointInner.normalized.z * wallThickness / 2f)
+            );
+
+            // Scale: width of segment, full shaft height, wall thickness
+            wall.transform.localScale = new Vector3(segmentWidth * 1.1f, shaftDepth, wallThickness);
+
+            // Rotate to face center
+            float facingAngle = Mathf.Atan2(midpointInner.z, midpointInner.x) * Mathf.Rad2Deg;
+            wall.transform.localRotation = Quaternion.Euler(0, -facingAngle + 90f, 0);
+
+            // Apply material
+            var renderer = wall.GetComponent<Renderer>();
+            if (renderer != null)
+            {
+                renderer.material = material;
+            }
+
+            // Collider is already added by CreatePrimitive
+            var collider = wall.GetComponent<BoxCollider>();
+            if (collider != null)
+            {
+                collider.isTrigger = false;
+            }
+        }
+
+        private void CreateShaftFloor(Material material)
+        {
+            GameObject floor = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            floor.name = "ShaftFloor";
+            floor.transform.SetParent(_shaftRoot.transform);
+            floor.transform.localPosition = new Vector3(0, -shaftDepth - 0.25f, 0);
+            floor.transform.localScale = new Vector3(shaftRadius * 2f, 0.5f, shaftRadius * 2f);
+
+            var renderer = floor.GetComponent<Renderer>();
+            if (renderer != null)
+            {
+                renderer.material = material;
+            }
+
+            // Ensure collider is solid
+            var collider = floor.GetComponent<CapsuleCollider>();
+            if (collider != null)
+            {
+                // Replace with box collider for flat floor
+                DestroyImmediate(collider);
+                var boxCollider = floor.AddComponent<BoxCollider>();
+                boxCollider.size = new Vector3(1, 0.5f, 1);
+            }
+        }
+
+        private Material CreateWallMaterial()
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+            {
+                shader = Shader.Find("Standard");
+            }
+
+            Material mat = new Material(shader);
+            mat.color = wallColor;
+            mat.SetFloat("_Smoothness", 0.1f);
+            return mat;
+        }
+
+        private void SetupVerticalMover()
+        {
+            // Check if already exists
+            _verticalMover = GetComponent<DepthVerticalMover>();
+            if (_verticalMover == null)
+            {
+                _verticalMover = gameObject.AddComponent<DepthVerticalMover>();
+            }
+
+            // Find references
+            Transform playerRoot = null;
+            Transform digAreaRoot = null;
+
+            GameObject player = GameObject.FindGameObjectWithTag("Player");
+            if (player != null)
+            {
+                playerRoot = player.transform;
+            }
+
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null)
+            {
+                digAreaRoot = digArea.transform;
+            }
+
+            // Set values via reflection since fields are private with SerializeField
+            var type = typeof(DepthVerticalMover);
+
+            var playerField = type.GetField("playerRoot", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (playerField != null && playerRoot != null)
+                playerField.SetValue(_verticalMover, playerRoot);
+
+            var digAreaField = type.GetField("digAreaRoot", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (digAreaField != null && digAreaRoot != null)
+                digAreaField.SetValue(_verticalMover, digAreaRoot);
+
+            var shaftField = type.GetField("digShaftRoot", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (shaftField != null && _shaftRoot != null)
+                shaftField.SetValue(_verticalMover, _shaftRoot.transform);
+
+            var unitsField = type.GetField("worldUnitsPerMeter", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (unitsField != null)
+                unitsField.SetValue(_verticalMover, worldUnitsPerMeter);
+
+            var smoothField = type.GetField("smoothTime", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (smoothField != null)
+                smoothField.SetValue(_verticalMover, smoothTime);
+
+            var maxSpeedField = type.GetField("maxDescentSpeed", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (maxSpeedField != null)
+                maxSpeedField.SetValue(_verticalMover, maxDescentSpeed);
+
+            var debugField = type.GetField("showDebugLogs", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (debugField != null)
+                debugField.SetValue(_verticalMover, showDebugLogs);
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[VerticalDiggingSetup] Configured DepthVerticalMover:");
+                Debug.Log($"  - playerRoot: {(playerRoot != null ? playerRoot.name : "null")}");
+                Debug.Log($"  - digAreaRoot: {(digAreaRoot != null ? digAreaRoot.name : "null")}");
+                Debug.Log($"  - worldUnitsPerMeter: {worldUnitsPerMeter}");
+                Debug.Log($"  - smoothTime: {smoothTime}");
+            }
+        }
+
+        [ContextMenu("Reset Vertical Digging")]
+        public void ResetVerticalDigging()
+        {
+            if (_shaftRoot != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_shaftRoot);
+                else
+                    DestroyImmediate(_shaftRoot);
+                _shaftRoot = null;
+            }
+
+            if (_verticalMover != null)
+            {
+                _verticalMover.ResetToStart();
+            }
+
+            _initialized = false;
+            Debug.Log("[VerticalDiggingSetup] Reset complete.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw shaft preview
+            Vector3 center = transform.position;
+
+            // Try to get center from DigSurfaceVisual
+            var digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+            if (digSurfaceVisual != null)
+            {
+                center = digSurfaceVisual.transform.position;
+            }
+
+            float topY = center.y;
+            var basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor != null)
+            {
+                topY = basementFloor.transform.position.y;
+            }
+
+            center.y = topY;
+
+            // Draw shaft opening
+            Gizmos.color = Color.yellow;
+            DrawGizmoCircle(center, shaftRadius, 32);
+
+            // Draw outer boundary
+            Gizmos.color = new Color(0.6f, 0.4f, 0.2f, 0.5f);
+            DrawGizmoCircle(center, shaftRadius + wallThickness, 32);
+
+            // Draw shaft bottom
+            Gizmos.color = Color.cyan;
+            Vector3 bottomCenter = center + Vector3.down * shaftDepth;
+            DrawGizmoCircle(bottomCenter, shaftRadius, 32);
+
+            // Draw vertical lines
+            for (int i = 0; i < 8; i++)
+            {
+                float angle = i * 45f * Mathf.Deg2Rad;
+                Vector3 top = center + new Vector3(Mathf.Cos(angle) * shaftRadius, 0, Mathf.Sin(angle) * shaftRadius);
+                Vector3 bottom = bottomCenter + new Vector3(Mathf.Cos(angle) * shaftRadius, 0, Mathf.Sin(angle) * shaftRadius);
+                Gizmos.DrawLine(top, bottom);
+            }
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

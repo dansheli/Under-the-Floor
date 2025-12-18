@@ -1,0 +1,294 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+using UnderTheFloor.Environment;
+using UnderTheFloor.Digging.NewVoxelTerrain;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Setup component that configures the scene for LOCAL digging behavior.
+    /// This replaces the old "elevator-style" global bowl deformation with
+    /// position-based local deformation where each dig affects only the area
+    /// around the hit point.
+    ///
+    /// Add this component to the DigArea or a manager object in the scene.
+    /// </summary>
+    public class LocalDiggingSetup : MonoBehaviour
+    {
+        [Header("Surface Settings")]
+        [SerializeField] private float surfaceSize = 6f;
+        [SerializeField] private int gridResolution = 48;
+        [SerializeField] private float digRadius = 1.2f;
+        [SerializeField] private float digDepthPerAction = 0.3f;
+        [SerializeField] private Color surfaceColor = new Color(0.45f, 0.32f, 0.18f, 1f);
+
+        [Header("References")]
+        [SerializeField] private Transform digAreaRoot;
+        [SerializeField] private Transform basementFloor;
+
+        [Header("Options")]
+        [SerializeField] private bool disableOldDeformers = true;
+        [SerializeField] private bool createHeightmapSurface = true;
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        private HeightmapDigSurface _heightmapSurface;
+        private bool _isInitialized = false;
+
+        public HeightmapDigSurface HeightmapSurface => _heightmapSurface;
+
+        private void Awake()
+        {
+            // Check if new SimpleVoxelTerrain system is present - if so, disable this legacy system
+            var newSystem = FindObjectOfType<SimpleVoxelTerrainSetup>();
+            if (newSystem != null)
+            {
+                Debug.Log($"[LocalDiggingSetup] SimpleVoxelTerrainSetup found - disabling this legacy system");
+                enabled = false;
+            }
+        }
+
+        private void Start()
+        {
+            // Double-check for new system
+            var newSystem = FindObjectOfType<SimpleVoxelTerrainSetup>();
+            if (newSystem != null)
+            {
+                enabled = false;
+                return;
+            }
+
+            StartCoroutine(DelayedSetup());
+        }
+
+        private System.Collections.IEnumerator DelayedSetup()
+        {
+            // Wait for other systems to initialize
+            yield return null;
+            yield return null;
+
+            Setup();
+        }
+
+        [ContextMenu("Setup Local Digging")]
+        public void Setup()
+        {
+            if (_isInitialized)
+            {
+                if (showDebugLogs) Debug.Log("[LocalDiggingSetup] Already initialized.");
+                return;
+            }
+
+            Debug.Log("[LocalDiggingSetup] ===== SETTING UP LOCAL DIGGING MODE =====");
+
+            // Find references
+            FindReferences();
+
+            // Disable old global deformation systems
+            if (disableOldDeformers)
+            {
+                DisableOldDeformers();
+            }
+
+            // Create or configure heightmap surface
+            if (createHeightmapSurface)
+            {
+                CreateHeightmapSurface();
+            }
+
+            _isInitialized = true;
+            Debug.Log("[LocalDiggingSetup] ===== LOCAL DIGGING SETUP COMPLETE =====");
+        }
+
+        private void FindReferences()
+        {
+            // Find dig area root
+            if (digAreaRoot == null)
+            {
+                GameObject digArea = GameObject.Find("DigArea");
+                if (digArea != null)
+                {
+                    digAreaRoot = digArea.transform;
+                }
+            }
+
+            // Find basement floor
+            if (basementFloor == null)
+            {
+                GameObject floor = GameObject.Find("BasementFloor");
+                if (floor != null)
+                {
+                    basementFloor = floor.transform;
+                }
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[LocalDiggingSetup] Found references:");
+                Debug.Log($"  - DigAreaRoot: {(digAreaRoot != null ? digAreaRoot.name : "NOT FOUND")}");
+                Debug.Log($"  - BasementFloor: {(basementFloor != null ? basementFloor.name : "NOT FOUND")}");
+            }
+        }
+
+        private void DisableOldDeformers()
+        {
+            Debug.Log("[LocalDiggingSetup] Disabling old global deformation systems...");
+
+            // Find and disable all DigSurfaceDeformer components
+            DigSurfaceDeformer[] deformers = FindObjectsOfType<DigSurfaceDeformer>();
+            foreach (var deformer in deformers)
+            {
+                deformer.enabled = false;
+                Debug.Log($"[LocalDiggingSetup] Disabled DigSurfaceDeformer on {deformer.gameObject.name}");
+            }
+
+            // Optionally disable the visual meshes created by old system
+            GameObject oldVisual = GameObject.Find("DigSurfaceVisual");
+            if (oldVisual != null)
+            {
+                // Don't destroy, just disable - in case we need to fall back
+                MeshRenderer renderer = oldVisual.GetComponent<MeshRenderer>();
+                if (renderer != null)
+                {
+                    renderer.enabled = false;
+                    Debug.Log("[LocalDiggingSetup] Disabled DigSurfaceVisual renderer");
+                }
+            }
+
+            Debug.Log($"[LocalDiggingSetup] Disabled {deformers.Length} old deformer(s)");
+        }
+
+        private void CreateHeightmapSurface()
+        {
+            // Check if HeightmapDigSurface already exists
+            _heightmapSurface = FindObjectOfType<HeightmapDigSurface>();
+            if (_heightmapSurface != null)
+            {
+                Debug.Log("[LocalDiggingSetup] HeightmapDigSurface already exists, skipping creation.");
+                return;
+            }
+
+            // Determine position
+            Vector3 surfacePosition = Vector3.zero;
+            if (digAreaRoot != null)
+            {
+                surfacePosition = digAreaRoot.position;
+            }
+            else if (basementFloor != null)
+            {
+                surfacePosition = basementFloor.position + Vector3.up * 0.05f;
+            }
+
+            // Create new GameObject with HeightmapDigSurface
+            GameObject heightmapObj = new GameObject("HeightmapDigSurface");
+            heightmapObj.transform.position = surfacePosition;
+
+            // Add required components
+            MeshFilter meshFilter = heightmapObj.AddComponent<MeshFilter>();
+            MeshRenderer meshRenderer = heightmapObj.AddComponent<MeshRenderer>();
+
+            // Add HeightmapDigSurface component
+            _heightmapSurface = heightmapObj.AddComponent<HeightmapDigSurface>();
+
+            // Configure via reflection (since fields are private with SerializeField)
+            SetPrivateField(_heightmapSurface, "surfaceSize", surfaceSize);
+            SetPrivateField(_heightmapSurface, "gridResolution", gridResolution);
+            SetPrivateField(_heightmapSurface, "digRadius", digRadius);
+            SetPrivateField(_heightmapSurface, "digDepthPerAction", digDepthPerAction);
+            SetPrivateField(_heightmapSurface, "surfaceColor", surfaceColor);
+
+            // Set layer
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer == -1) groundLayer = 0;
+            heightmapObj.layer = groundLayer;
+
+            // Parent to dig area if exists
+            if (digAreaRoot != null)
+            {
+                heightmapObj.transform.SetParent(digAreaRoot, true);
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[LocalDiggingSetup] Created HeightmapDigSurface:");
+                Debug.Log($"  - Position: {surfacePosition}");
+                Debug.Log($"  - Surface size: {surfaceSize}");
+                Debug.Log($"  - Grid resolution: {gridResolution}");
+                Debug.Log($"  - Dig radius: {digRadius}");
+            }
+        }
+
+        private void SetPrivateField(object obj, string fieldName, object value)
+        {
+            var field = obj.GetType().GetField(fieldName,
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance);
+            if (field != null)
+            {
+                field.SetValue(obj, value);
+            }
+        }
+
+        /// <summary>
+        /// Get the center depth from the heightmap surface.
+        /// </summary>
+        public float GetCurrentCenterDepth()
+        {
+            if (_heightmapSurface != null)
+            {
+                return _heightmapSurface.CurrentCenterDepth;
+            }
+            return 0f;
+        }
+
+        /// <summary>
+        /// Reset the dig surface to flat.
+        /// </summary>
+        public void ResetDigSurface()
+        {
+            if (_heightmapSurface != null)
+            {
+                _heightmapSurface.ResetSurface();
+
+                // Also reset depth manager
+                if (DepthManager.Instance != null)
+                {
+                    DepthManager.Instance.ResetDepth();
+                }
+            }
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = transform.position;
+            if (digAreaRoot != null)
+            {
+                center = digAreaRoot.position;
+            }
+
+            // Draw surface bounds
+            Gizmos.color = Color.green;
+            float halfSize = surfaceSize / 2f;
+            Gizmos.DrawWireCube(center, new Vector3(surfaceSize, 0.1f, surfaceSize));
+
+            // Draw dig radius sample
+            Gizmos.color = Color.yellow;
+            DrawGizmoCircle(center, digRadius, 24);
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

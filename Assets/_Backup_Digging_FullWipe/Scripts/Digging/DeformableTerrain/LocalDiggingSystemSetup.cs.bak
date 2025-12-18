@@ -1,0 +1,519 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+using UnderTheFloor.Environment;
+using UnderTheFloor.Digging.NewVoxelTerrain;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Sets up the local digging system in the scene.
+    /// Creates a DeformableDigTerrain that fills the floor hole exactly,
+    /// disables old elevator-style systems, and configures shaft walls.
+    /// </summary>
+    public class LocalDiggingSystemSetup : MonoBehaviour
+    {
+        [Header("Terrain Settings")]
+        [SerializeField] private float terrainWidth = 6f;
+        [SerializeField] private float terrainLength = 6f;
+        [SerializeField] private int resolutionX = 64;
+        [SerializeField] private int resolutionZ = 64;
+        [SerializeField] private Color terrainColor = new Color(0.45f, 0.32f, 0.18f, 1f);
+
+        [Header("Dig Settings")]
+        [SerializeField] private float digRadius = 1.2f;
+        [SerializeField] private float digDepthPerHit = 0.25f;
+        [SerializeField] private float maxDepth = 50f;
+
+        [Header("Position")]
+        [SerializeField] private bool autoAlignToFloorHole = true;
+        [SerializeField] private float verticalOffset = -0.02f; // Slightly below floor to avoid z-fighting
+
+        [Header("Old Systems")]
+        [SerializeField] private bool disableOldSystems = true;
+        [SerializeField] private bool disableShaftGenerator = false; // Keep shaft walls
+        [SerializeField] private bool removeFloatingPlates = true;
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        private DeformableDigTerrain _terrain;
+        private bool _isInitialized = false;
+
+        public DeformableDigTerrain Terrain => _terrain;
+
+        private void Awake()
+        {
+            // Check if new SimpleVoxelTerrain system is present - if so, disable this legacy system
+            var newSystem = FindObjectOfType<SimpleVoxelTerrainSetup>();
+            if (newSystem != null)
+            {
+                Debug.Log($"[LocalDiggingSystemSetup] SimpleVoxelTerrainSetup found - disabling this legacy system");
+                enabled = false;
+            }
+        }
+
+        private void Start()
+        {
+            // Double-check for new system
+            var newSystem = FindObjectOfType<SimpleVoxelTerrainSetup>();
+            if (newSystem != null)
+            {
+                enabled = false;
+                return;
+            }
+
+            StartCoroutine(DelayedSetup());
+        }
+
+        private System.Collections.IEnumerator DelayedSetup()
+        {
+            // Wait for other systems
+            yield return null;
+            yield return null;
+
+            Setup();
+        }
+
+        [ContextMenu("Setup Local Digging System")]
+        public void Setup()
+        {
+            if (_isInitialized)
+            {
+                Debug.Log("[LocalDiggingSystemSetup] Already initialized.");
+                return;
+            }
+
+            Debug.Log("[LocalDiggingSystemSetup] ========== SETTING UP LOCAL DIGGING SYSTEM ==========");
+
+            // Step 1: Disable old systems
+            if (disableOldSystems)
+            {
+                DisableOldSystems();
+            }
+
+            // Step 2: Remove floating plates/duplicate surfaces
+            if (removeFloatingPlates)
+            {
+                RemoveFloatingPlates();
+            }
+
+            // Step 3: Find or create terrain position
+            Vector3 terrainPosition = FindTerrainPosition();
+
+            // Step 4: Create DeformableDigTerrain
+            CreateDeformableTerrain(terrainPosition);
+
+            // Step 5: Ensure shaft walls are static
+            ConfigureShaftWalls();
+
+            _isInitialized = true;
+
+            Debug.Log("[LocalDiggingSystemSetup] ========== SETUP COMPLETE ==========");
+            LogFinalState();
+        }
+
+        private void DisableOldSystems()
+        {
+            Debug.Log("[LocalDiggingSystemSetup] Disabling old systems...");
+
+            // Disable DepthVerticalMover elevator mode
+            DepthVerticalMover[] movers = FindObjectsOfType<DepthVerticalMover>();
+            foreach (var mover in movers)
+            {
+                // Set enableElevatorMode to false via reflection
+                var field = typeof(DepthVerticalMover).GetField("enableElevatorMode",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (field != null)
+                {
+                    field.SetValue(mover, false);
+                    Debug.Log($"[LocalDiggingSystemSetup] Disabled elevator mode on {mover.gameObject.name}");
+                }
+            }
+
+            // Disable old DigSurfaceDeformer
+            DigSurfaceDeformer[] deformers = FindObjectsOfType<DigSurfaceDeformer>();
+            foreach (var deformer in deformers)
+            {
+                deformer.enabled = false;
+                // Hide its renderer
+                MeshRenderer renderer = deformer.GetComponent<MeshRenderer>();
+                if (renderer != null)
+                {
+                    renderer.enabled = false;
+                }
+                Debug.Log($"[LocalDiggingSystemSetup] Disabled DigSurfaceDeformer on {deformer.gameObject.name}");
+            }
+
+            // Disable old HeightmapDigSurface if exists
+            HeightmapDigSurface[] heightmaps = FindObjectsOfType<HeightmapDigSurface>();
+            foreach (var heightmap in heightmaps)
+            {
+                heightmap.enabled = false;
+                MeshRenderer renderer = heightmap.GetComponent<MeshRenderer>();
+                if (renderer != null)
+                {
+                    renderer.enabled = false;
+                }
+                Debug.Log($"[LocalDiggingSystemSetup] Disabled HeightmapDigSurface on {heightmap.gameObject.name}");
+            }
+
+            // Disable LocalDiggingSetup if exists (old version)
+            var oldSetups = FindObjectsOfType<LocalDiggingSetup>();
+            foreach (var setup in oldSetups)
+            {
+                setup.enabled = false;
+                Debug.Log($"[LocalDiggingSystemSetup] Disabled old LocalDiggingSetup on {setup.gameObject.name}");
+            }
+        }
+
+        private void RemoveFloatingPlates()
+        {
+            Debug.Log("[LocalDiggingSystemSetup] Removing floating plates and old dig surfaces...");
+
+            // Find and disable DigPlatform (the old circular plate)
+            GameObject digPlatform = GameObject.Find("DigPlatform");
+            if (digPlatform != null)
+            {
+                digPlatform.SetActive(false);
+                Debug.Log("[LocalDiggingSystemSetup] Disabled DigPlatform");
+            }
+
+            // Find and disable DigSurface (the object with the collider that receives raycasts)
+            GameObject digSurface = GameObject.Find("DigSurface");
+            if (digSurface != null)
+            {
+                // Don't disable the entire object - just hide the renderer and disable old components
+                // Keep the collider so raycast can still detect "diggable area" but we process via DeformableDigTerrain
+                MeshRenderer renderer = digSurface.GetComponent<MeshRenderer>();
+                if (renderer != null)
+                {
+                    renderer.enabled = false;
+                    Debug.Log("[LocalDiggingSystemSetup] Disabled DigSurface renderer");
+                }
+
+                // Disable any old deformers on it
+                DigSurfaceDeformer oldDeformer = digSurface.GetComponent<DigSurfaceDeformer>();
+                if (oldDeformer != null)
+                {
+                    oldDeformer.enabled = false;
+                    Debug.Log("[LocalDiggingSystemSetup] Disabled DigSurfaceDeformer on DigSurface");
+                }
+            }
+
+            // Find and disable DigSurfaceVisual
+            GameObject digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+            if (digSurfaceVisual != null)
+            {
+                // Check if it has a DeformableDigTerrain - if so, don't disable
+                if (digSurfaceVisual.GetComponent<DeformableDigTerrain>() == null)
+                {
+                    digSurfaceVisual.SetActive(false);
+                    Debug.Log("[LocalDiggingSystemSetup] Disabled DigSurfaceVisual");
+                }
+            }
+
+            // Find and disable HeightmapDigSurface object
+            GameObject heightmapObj = GameObject.Find("HeightmapDigSurface");
+            if (heightmapObj != null)
+            {
+                heightmapObj.SetActive(false);
+                Debug.Log("[LocalDiggingSystemSetup] Disabled HeightmapDigSurface object");
+            }
+
+            // Remove UnifiedDigSurfaceRoot if exists
+            GameObject unifiedRoot = GameObject.Find("UnifiedDigSurfaceRoot");
+            if (unifiedRoot != null)
+            {
+                unifiedRoot.SetActive(false);
+                Debug.Log("[LocalDiggingSystemSetup] Disabled UnifiedDigSurfaceRoot");
+            }
+        }
+
+        private Vector3 FindTerrainPosition()
+        {
+            Vector3 position = Vector3.zero;
+            float floorY = -3.1f; // Default basement floor Y
+
+            if (autoAlignToFloorHole)
+            {
+                // Try to find BasementFloor
+                GameObject basementFloor = GameObject.Find("BasementFloor");
+                if (basementFloor != null)
+                {
+                    floorY = basementFloor.transform.position.y;
+                    position = basementFloor.transform.position;
+                    Debug.Log($"[LocalDiggingSystemSetup] Found BasementFloor at Y={floorY}");
+                }
+
+                // Try to find DigArea for center position
+                GameObject digArea = GameObject.Find("DigArea");
+                if (digArea != null)
+                {
+                    position.x = digArea.transform.position.x;
+                    position.z = digArea.transform.position.z;
+                    Debug.Log($"[LocalDiggingSystemSetup] Found DigArea at ({position.x}, {position.z})");
+                }
+
+                // Try to get size from existing surface
+                DigSurfaceDeformer deformer = FindObjectOfType<DigSurfaceDeformer>();
+                if (deformer != null)
+                {
+                    float meshSize = deformer.GetMeshSize();
+                    terrainWidth = meshSize;
+                    terrainLength = meshSize;
+                    Debug.Log($"[LocalDiggingSystemSetup] Using size from DigSurfaceDeformer: {meshSize}x{meshSize}");
+                }
+            }
+
+            position.y = floorY + verticalOffset;
+
+            Debug.Log($"[LocalDiggingSystemSetup] Terrain position: {position}");
+            return position;
+        }
+
+        private void CreateDeformableTerrain(Vector3 position)
+        {
+            // Check if already exists
+            _terrain = FindObjectOfType<DeformableDigTerrain>();
+            if (_terrain != null && _terrain.IsInitialized)
+            {
+                Debug.Log("[LocalDiggingSystemSetup] DeformableDigTerrain already exists.");
+                return;
+            }
+
+            // Create new GameObject
+            GameObject terrainObj = new GameObject("DeformableDigTerrain");
+            terrainObj.transform.position = position;
+
+            // Add required components
+            terrainObj.AddComponent<MeshFilter>();
+            terrainObj.AddComponent<MeshRenderer>();
+            terrainObj.AddComponent<MeshCollider>();
+
+            // Add DeformableDigTerrain
+            _terrain = terrainObj.AddComponent<DeformableDigTerrain>();
+
+            // Configure via reflection
+            SetPrivateField(_terrain, "width", terrainWidth);
+            SetPrivateField(_terrain, "length", terrainLength);
+            SetPrivateField(_terrain, "resolutionX", resolutionX);
+            SetPrivateField(_terrain, "resolutionZ", resolutionZ);
+            SetPrivateField(_terrain, "digRadius", digRadius);
+            SetPrivateField(_terrain, "digDepthPerHit", digDepthPerHit);
+            SetPrivateField(_terrain, "maxDepth", maxDepth);
+            SetPrivateField(_terrain, "terrainColor", terrainColor);
+            SetPrivateField(_terrain, "showDebugLogs", showDebugLogs);
+
+            // Set layer to Ground
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer != -1)
+            {
+                terrainObj.layer = groundLayer;
+            }
+
+            // Parent to DigArea if exists
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null)
+            {
+                terrainObj.transform.SetParent(digArea.transform, true);
+            }
+
+            Debug.Log($"[LocalDiggingSystemSetup] Created DeformableDigTerrain:");
+            Debug.Log($"  Position: {position}");
+            Debug.Log($"  Size: {terrainWidth}x{terrainLength}");
+            Debug.Log($"  Resolution: {resolutionX}x{resolutionZ}");
+            Debug.Log($"  Dig radius: {digRadius}");
+        }
+
+        private void ConfigureShaftWalls()
+        {
+            if (disableShaftGenerator)
+            {
+                // Disable shaft generator (but keep existing walls)
+                DigShaftGenerator[] generators = FindObjectsOfType<DigShaftGenerator>();
+                foreach (var gen in generators)
+                {
+                    gen.enabled = false;
+                    Debug.Log($"[LocalDiggingSystemSetup] Disabled DigShaftGenerator on {gen.gameObject.name}");
+                }
+
+                VerticalDiggingSetup[] setups = FindObjectsOfType<VerticalDiggingSetup>();
+                foreach (var setup in setups)
+                {
+                    setup.enabled = false;
+                    Debug.Log($"[LocalDiggingSystemSetup] Disabled VerticalDiggingSetup on {setup.gameObject.name}");
+                }
+            }
+            else
+            {
+                Debug.Log("[LocalDiggingSystemSetup] Keeping shaft wall generators active.");
+            }
+
+            // Make sure shaft floor at bottom is solid
+            GameObject shaftFloor = GameObject.Find("ShaftFloor");
+            if (shaftFloor != null)
+            {
+                Collider col = shaftFloor.GetComponent<Collider>();
+                if (col != null)
+                {
+                    col.isTrigger = false;
+                    Debug.Log("[LocalDiggingSystemSetup] Ensured ShaftFloor collider is solid.");
+                }
+            }
+        }
+
+        private void SetPrivateField(object obj, string fieldName, object value)
+        {
+            var field = obj.GetType().GetField(fieldName,
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (field != null)
+            {
+                field.SetValue(obj, value);
+            }
+        }
+
+        private void LogFinalState()
+        {
+            Debug.Log("[LocalDiggingSystemSetup] ============================================");
+            Debug.Log("[LocalDiggingSystemSetup] ===== LOCAL DIGGING SYSTEM - FINAL STATE =====");
+            Debug.Log("[LocalDiggingSystemSetup] ============================================");
+
+            // Terrain status
+            Debug.Log($"[LocalDiggingSystemSetup] TERRAIN:");
+            Debug.Log($"  DeformableDigTerrain: {(_terrain != null ? "✓ CREATED" : "✗ NOT FOUND")}");
+            if (_terrain != null)
+            {
+                Debug.Log($"    Position: {_terrain.transform.position}");
+                Debug.Log($"    Size: {_terrain.Width}x{_terrain.Length}");
+                Debug.Log($"    Resolution: {resolutionX}x{resolutionZ}");
+                Debug.Log($"    Dig radius: {digRadius}");
+                Debug.Log($"    Max depth: {maxDepth}m");
+                Debug.Log($"    Layer: {LayerMask.LayerToName(_terrain.gameObject.layer)}");
+            }
+
+            // Check alignment with floor hole
+            Debug.Log($"[LocalDiggingSystemSetup] ALIGNMENT:");
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null && _terrain != null)
+            {
+                Vector3 terrainPos = _terrain.transform.position;
+                Vector3 digAreaPos = digArea.transform.position;
+                float xDiff = Mathf.Abs(terrainPos.x - digAreaPos.x);
+                float zDiff = Mathf.Abs(terrainPos.z - digAreaPos.z);
+                Debug.Log($"  Terrain center vs DigArea: X diff={xDiff:F3}, Z diff={zDiff:F3}");
+                Debug.Log($"  Alignment: {(xDiff < 0.01f && zDiff < 0.01f ? "✓ ALIGNED" : "⚠ MISALIGNED")}");
+            }
+
+            GameObject basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor != null && _terrain != null)
+            {
+                float floorY = basementFloor.transform.position.y;
+                float terrainY = _terrain.transform.position.y;
+                float yDiff = terrainY - floorY;
+                Debug.Log($"  Terrain Y vs BasementFloor Y: {terrainY:F3} vs {floorY:F3} (diff={yDiff:F3})");
+                Debug.Log($"  Height alignment: {(Mathf.Abs(yDiff) < 0.1f ? "✓ OK" : "⚠ CHECK")}");
+            }
+
+            // Check DepthVerticalMover state
+            Debug.Log($"[LocalDiggingSystemSetup] ELEVATOR MODE:");
+            DepthVerticalMover mover = FindObjectOfType<DepthVerticalMover>();
+            if (mover != null)
+            {
+                var field = typeof(DepthVerticalMover).GetField("enableElevatorMode",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (field != null)
+                {
+                    bool elevatorMode = (bool)field.GetValue(mover);
+                    Debug.Log($"  DepthVerticalMover.enableElevatorMode: {elevatorMode}");
+                    Debug.Log($"  Status: {(!elevatorMode ? "✓ DISABLED (local digging active)" : "⚠ ENABLED (elevator mode still on)")}");
+                }
+            }
+            else
+            {
+                Debug.Log($"  DepthVerticalMover: Not found in scene");
+            }
+
+            // Check for active old systems
+            Debug.Log($"[LocalDiggingSystemSetup] OLD SYSTEMS STATUS:");
+            int activeDeformers = 0;
+            foreach (var d in FindObjectsOfType<DigSurfaceDeformer>())
+            {
+                if (d.enabled) activeDeformers++;
+            }
+            Debug.Log($"  Active DigSurfaceDeformers: {activeDeformers} {(activeDeformers == 0 ? "✓" : "⚠")}");
+
+            int activeHeightmaps = 0;
+            foreach (var h in FindObjectsOfType<HeightmapDigSurface>())
+            {
+                if (h.enabled) activeHeightmaps++;
+            }
+            Debug.Log($"  Active HeightmapDigSurfaces: {activeHeightmaps} {(activeHeightmaps == 0 ? "✓" : "⚠")}");
+
+            // Check shaft walls
+            Debug.Log($"[LocalDiggingSystemSetup] SHAFT WALLS:");
+            GameObject shaftRoot = GameObject.Find("DigShaftRoot");
+            Debug.Log($"  DigShaftRoot: {(shaftRoot != null ? "✓ Present" : "✗ Not found")}");
+
+            DigShaftGenerator shaftGen = FindObjectOfType<DigShaftGenerator>();
+            if (shaftGen != null)
+            {
+                Debug.Log($"  DigShaftGenerator: {(shaftGen.enabled ? "Active" : "Disabled")}");
+            }
+
+            Debug.Log("[LocalDiggingSystemSetup] ============================================");
+            Debug.Log("[LocalDiggingSystemSetup] Ready for local digging! Dig actions will");
+            Debug.Log("[LocalDiggingSystemSetup] create craters at hit positions, not global bowls.");
+            Debug.Log("[LocalDiggingSystemSetup] ============================================");
+        }
+
+        [ContextMenu("Reset Local Digging System")]
+        public void Reset()
+        {
+            if (_terrain != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_terrain.gameObject);
+                else
+                    DestroyImmediate(_terrain.gameObject);
+                _terrain = null;
+            }
+
+            _isInitialized = false;
+            Debug.Log("[LocalDiggingSystemSetup] Reset complete.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = transform.position;
+
+            // Try to find DigArea
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null)
+            {
+                center = digArea.transform.position;
+            }
+
+            // Draw terrain bounds
+            Gizmos.color = Color.green;
+            Gizmos.DrawWireCube(center, new Vector3(terrainWidth, 0.1f, terrainLength));
+
+            // Draw dig radius
+            Gizmos.color = Color.yellow;
+            DrawGizmoCircle(center, digRadius, 24);
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

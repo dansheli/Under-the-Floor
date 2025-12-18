@@ -1,0 +1,414 @@
+using UnityEngine;
+using UnderTheFloor.Digging.VoxelTerrain;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging.NewVoxelTerrain
+{
+    /// <summary>
+    /// Simple voxel-based diggable terrain.
+    /// Creates a solid volume of soil that can be carved in any direction.
+    /// No shafts, no walls - just a volume that the player digs into freely.
+    /// </summary>
+    [RequireComponent(typeof(MeshFilter))]
+    [RequireComponent(typeof(MeshRenderer))]
+    [RequireComponent(typeof(MeshCollider))]
+    public class SimpleVoxelTerrain : MonoBehaviour, IDigTerrain
+    {
+        [Header("Grid Settings")]
+        [Tooltip("Number of voxels in X direction")]
+        public int gridSizeX = 32;
+
+        [Tooltip("Number of voxels in Y direction (depth)")]
+        public int gridSizeY = 64;
+
+        [Tooltip("Number of voxels in Z direction")]
+        public int gridSizeZ = 32;
+
+        [Tooltip("World-space size of each voxel (smaller = more detail)")]
+        public float voxelSize = 0.25f;
+
+        [Header("Terrain Shape")]
+        [Tooltip("Radius of the dig area at the surface")]
+        public float terrainRadius = 4.5f;
+
+        [Tooltip("Y position of the top surface (basement floor level)")]
+        public float topSurfaceY = 0f;
+
+        [Header("Digging Settings")]
+        [Tooltip("Multiplier for dig radius")]
+        public float digRadiusMultiplier = 1f;
+
+        [Tooltip("Multiplier for dig power")]
+        public float digPowerMultiplier = 1f;
+
+        [Tooltip("Resources per unit volume dug")]
+        public float resourcesPerVolume = 0.5f;
+
+        [Header("Mesh Settings")]
+        [Tooltip("Iso level for Marching Cubes (0.5 = standard)")]
+        public float isoLevel = 0.5f;
+
+        [Tooltip("Use smooth normals for the mesh")]
+        public bool smoothNormals = true;
+
+        [Header("Material")]
+        [Tooltip("Material for the terrain mesh")]
+        public Material terrainMaterial;
+
+        // Components
+        private MeshFilter meshFilter;
+        private MeshRenderer meshRenderer;
+        private MeshCollider meshCollider;
+
+        // Voxel data (reusing existing VoxelGrid from the project)
+        private VoxelGrid grid;
+        private Mesh terrainMesh;
+
+        // State
+        private bool isInitialized = false;
+
+        // IDigTerrain implementation
+        public bool IsInitialized => isInitialized;
+
+        private void Awake()
+        {
+            meshFilter = GetComponent<MeshFilter>();
+            meshRenderer = GetComponent<MeshRenderer>();
+            meshCollider = GetComponent<MeshCollider>();
+        }
+
+        /// <summary>
+        /// Initialize the terrain with specified parameters.
+        /// Called by SimpleVoxelTerrainSetup after positioning.
+        /// </summary>
+        public void Initialize(float surfaceY, float radius)
+        {
+            if (isInitialized)
+            {
+                Debug.LogWarning("[SimpleVoxelTerrain] Already initialized!");
+                return;
+            }
+
+            topSurfaceY = surfaceY;
+            terrainRadius = radius;
+
+            Debug.Log($"[SimpleVoxelTerrain] ========== INITIALIZING ==========");
+            Debug.Log($"[SimpleVoxelTerrain] Grid: {gridSizeX}x{gridSizeY}x{gridSizeZ}, voxelSize={voxelSize}");
+            Debug.Log($"[SimpleVoxelTerrain] TopSurfaceY: {topSurfaceY}, Radius: {terrainRadius}");
+
+            // Calculate grid origin
+            // Grid extends DOWNWARD from topSurfaceY
+            float gridHeight = gridSizeY * voxelSize;
+            float gridWidth = gridSizeX * voxelSize;
+            float gridDepth = gridSizeZ * voxelSize;
+
+            Vector3 gridOrigin = new Vector3(
+                transform.position.x - gridWidth / 2f,
+                topSurfaceY - gridHeight,  // Grid bottom - extends UP to topSurfaceY
+                transform.position.z - gridDepth / 2f
+            );
+
+            Debug.Log($"[SimpleVoxelTerrain] Grid origin: {gridOrigin}");
+            Debug.Log($"[SimpleVoxelTerrain] Grid spans Y: {gridOrigin.y:F2} to {gridOrigin.y + gridHeight:F2}");
+
+            // Create voxel grid
+            grid = new VoxelGrid(gridSizeX, gridSizeY, gridSizeZ, voxelSize, gridOrigin);
+
+            // Fill with cylindrical solid shape
+            grid.FillCylinder(terrainRadius, topSurfaceY);
+
+            // Create terrain mesh
+            terrainMesh = new Mesh();
+            terrainMesh.name = "SimpleVoxelTerrainMesh";
+            terrainMesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+
+            meshFilter.mesh = terrainMesh;
+
+            // Apply material
+            if (terrainMaterial != null)
+            {
+                meshRenderer.material = terrainMaterial;
+            }
+            else
+            {
+                // Create default brown dirt material
+                CreateDefaultMaterial();
+            }
+
+            // Generate the mesh
+            RegenerateMesh();
+
+            // Ensure collider is solid
+            meshCollider.sharedMesh = terrainMesh;
+            meshCollider.convex = false;
+            meshCollider.isTrigger = false;
+            meshCollider.enabled = true;
+
+            isInitialized = true;
+
+            // Log final state
+            LogBoundsInfo();
+            Debug.Log($"[SimpleVoxelTerrain] ========== INITIALIZATION COMPLETE ==========");
+        }
+
+        /// <summary>
+        /// Create a default dirt material if none assigned.
+        /// </summary>
+        private void CreateDefaultMaterial()
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+            {
+                shader = Shader.Find("Standard");
+            }
+
+            Material mat = new Material(shader);
+            mat.name = "SimpleVoxelTerrain_Dirt";
+            mat.color = new Color(0.45f, 0.32f, 0.18f, 1f);
+
+            if (mat.HasProperty("_BaseColor"))
+            {
+                mat.SetColor("_BaseColor", mat.color);
+            }
+            if (mat.HasProperty("_Smoothness"))
+            {
+                mat.SetFloat("_Smoothness", 0.1f);
+            }
+
+            meshRenderer.material = mat;
+            terrainMaterial = mat;
+        }
+
+        /// <summary>
+        /// Regenerate the mesh from voxel data using Marching Cubes.
+        /// </summary>
+        private void RegenerateMesh()
+        {
+            if (grid == null) return;
+
+            MarchingCubes.GenerateMesh(grid, terrainMesh, isoLevel, smoothNormals);
+
+            // Update collider
+            meshCollider.sharedMesh = null;
+            meshCollider.sharedMesh = terrainMesh;
+
+            grid.ClearAllDirtyFlags();
+        }
+
+        /// <summary>
+        /// Log bounds information for debugging.
+        /// </summary>
+        private void LogBoundsInfo()
+        {
+            if (meshCollider != null && meshCollider.sharedMesh != null)
+            {
+                Bounds b = meshCollider.bounds;
+                float meshTopY = b.center.y + b.extents.y;
+                float meshBottomY = b.center.y - b.extents.y;
+
+                Debug.Log($"[SimpleVoxelTerrain] ========== BOUNDS INFO ==========");
+                Debug.Log($"[SimpleVoxelTerrain] Mesh bounds center: {b.center}");
+                Debug.Log($"[SimpleVoxelTerrain] Mesh bounds extents: {b.extents}");
+                Debug.Log($"[SimpleVoxelTerrain] Mesh TOP Y: {meshTopY:F2} (target topSurfaceY: {topSurfaceY:F2})");
+                Debug.Log($"[SimpleVoxelTerrain] Mesh BOTTOM Y: {meshBottomY:F2}");
+                Debug.Log($"[SimpleVoxelTerrain] Vertices: {terrainMesh.vertexCount}");
+
+                float diff = Mathf.Abs(meshTopY - topSurfaceY);
+                if (diff > 0.5f)
+                {
+                    Debug.LogWarning($"[SimpleVoxelTerrain] Mesh top ({meshTopY:F2}) differs from topSurfaceY ({topSurfaceY:F2}) by {diff:F2}m!");
+                }
+                else
+                {
+                    Debug.Log($"[SimpleVoxelTerrain] Surface alignment OK (diff: {diff:F2}m)");
+                }
+            }
+        }
+
+        #region IDigTerrain Implementation
+
+        /// <summary>
+        /// Attempt to dig at the specified world position.
+        /// </summary>
+        public DigResult TryDigAt(Vector3 worldPosition, float power, float radius)
+        {
+            if (!isInitialized)
+            {
+                Debug.LogWarning("[SimpleVoxelTerrain] Not initialized - cannot dig");
+                return DigResult.Failed;
+            }
+
+            Debug.Log($"[SimpleVoxelTerrain] TryDigAt: pos={worldPosition}, power={power}, radius={radius}");
+
+            // Check bounds
+            if (!grid.IsInBounds(worldPosition))
+            {
+                Debug.LogWarning($"[SimpleVoxelTerrain] Position out of bounds: {worldPosition}");
+                return DigResult.Failed;
+            }
+
+            // Check if there's material to dig
+            float currentDensity = grid.GetDensityAtWorld(worldPosition);
+            if (currentDensity < 0.1f)
+            {
+                Debug.Log($"[SimpleVoxelTerrain] No material at position (density={currentDensity:F2})");
+                return DigResult.Failed;
+            }
+
+            // Apply dig
+            float effectiveRadius = radius * digRadiusMultiplier;
+            float effectivePower = power * digPowerMultiplier;
+
+            int volumeRemoved = grid.DigSphere(worldPosition, effectiveRadius, effectivePower);
+
+            if (volumeRemoved <= 0)
+            {
+                return DigResult.Failed;
+            }
+
+            // Regenerate mesh
+            RegenerateMesh();
+
+            // Calculate depth and resources
+            float depth = GetDepthAt(worldPosition);
+            int layer = GetLayerAtDepth(depth);
+            ResourceType resourceType = GetResourceTypeForLayer(layer);
+            int resourceAmount = Mathf.Max(1, Mathf.RoundToInt(volumeRemoved * resourcesPerVolume));
+
+            Debug.Log($"[SimpleVoxelTerrain] DIG SUCCESS!");
+            Debug.Log($"[SimpleVoxelTerrain]   Volume removed: {volumeRemoved}");
+            Debug.Log($"[SimpleVoxelTerrain]   Depth: {depth:F2}m, Layer: {layer}");
+            Debug.Log($"[SimpleVoxelTerrain]   Resource: {resourceType} x{resourceAmount}");
+
+            return DigResult.Success(worldPosition, volumeRemoved, resourceAmount, resourceType, depth, layer);
+        }
+
+        /// <summary>
+        /// Check if a position is within diggable bounds and has material.
+        /// </summary>
+        public bool IsPositionDiggable(Vector3 worldPosition)
+        {
+            if (!isInitialized) return false;
+            return grid.IsInBounds(worldPosition) && grid.GetDensityAtWorld(worldPosition) > 0.1f;
+        }
+
+        /// <summary>
+        /// Get density at a world position.
+        /// </summary>
+        public float GetDensityAt(Vector3 worldPosition)
+        {
+            if (!isInitialized) return 0f;
+            return grid.GetDensityAtWorld(worldPosition);
+        }
+
+        /// <summary>
+        /// Get depth below surface at a world position.
+        /// </summary>
+        public float GetDepthAt(Vector3 worldPosition)
+        {
+            return topSurfaceY - worldPosition.y;
+        }
+
+        /// <summary>
+        /// Reset terrain to original state.
+        /// </summary>
+        public void ResetTerrain()
+        {
+            if (!isInitialized)
+            {
+                Debug.LogWarning("[SimpleVoxelTerrain] Not initialized - cannot reset");
+                return;
+            }
+
+            Debug.Log("[SimpleVoxelTerrain] Resetting terrain...");
+            grid.FillCylinder(terrainRadius, topSurfaceY);
+            RegenerateMesh();
+        }
+
+        #endregion
+
+        #region Layer and Resource Mapping
+
+        /// <summary>
+        /// Get underground layer (1-5) based on depth.
+        /// </summary>
+        private int GetLayerAtDepth(float depth)
+        {
+            // Check DepthManager if available
+            var depthManager = DepthManager.Instance;
+            if (depthManager != null)
+            {
+                return depthManager.CurrentLayer;
+            }
+
+            // Fallback layer calculation
+            if (depth < 10f) return 1;  // Soil
+            if (depth < 20f) return 2;  // Clay
+            if (depth < 35f) return 3;  // Rock/Coal
+            if (depth < 45f) return 4;  // Metal/Iron
+            return 5;                    // Ancient Ruins
+        }
+
+        /// <summary>
+        /// Get resource type for a given layer.
+        /// </summary>
+        private ResourceType GetResourceTypeForLayer(int layer)
+        {
+            switch (layer)
+            {
+                case 1: return ResourceType.Dirt;
+                case 2: return ResourceType.Clay;
+                case 3: return ResourceType.Coal;
+                case 4: return ResourceType.IronOre;
+                case 5: return ResourceType.AncientArtifact;
+                default: return ResourceType.Dirt;
+            }
+        }
+
+        #endregion
+
+        #region Debug Gizmos
+
+        private void OnDrawGizmosSelected()
+        {
+            if (!isInitialized || grid == null) return;
+
+            // Draw grid bounds
+            Bounds bounds = grid.GetWorldBounds();
+            Gizmos.color = Color.cyan;
+            Gizmos.DrawWireCube(bounds.center, bounds.size);
+
+            // Draw top surface marker
+            Gizmos.color = Color.green;
+            Vector3 surfaceCenter = new Vector3(transform.position.x, topSurfaceY, transform.position.z);
+            Gizmos.DrawWireSphere(surfaceCenter, 0.3f);
+
+            // Draw cylinder outline at surface
+            Gizmos.color = Color.yellow;
+            DrawWireCircle(surfaceCenter, terrainRadius, 24);
+        }
+
+        private void DrawWireCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            for (int i = 0; i < segments; i++)
+            {
+                float a1 = i * angleStep * Mathf.Deg2Rad;
+                float a2 = (i + 1) * angleStep * Mathf.Deg2Rad;
+                Vector3 p1 = center + new Vector3(Mathf.Cos(a1) * radius, 0, Mathf.Sin(a1) * radius);
+                Vector3 p2 = center + new Vector3(Mathf.Cos(a2) * radius, 0, Mathf.Sin(a2) * radius);
+                Gizmos.DrawLine(p1, p2);
+            }
+        }
+
+        #endregion
+
+        private void OnDestroy()
+        {
+            if (terrainMesh != null)
+            {
+                Destroy(terrainMesh);
+            }
+        }
+    }
+}

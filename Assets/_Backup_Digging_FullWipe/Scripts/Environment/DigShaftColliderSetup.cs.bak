@@ -1,0 +1,412 @@
+using UnityEngine;
+using System.Collections.Generic;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// Runtime script that ensures all colliders are properly configured for the dig shaft.
+    /// - Makes dig surface colliders triggers (so player can pass through)
+    /// - Disables original BasementFloor collider
+    /// - Creates frame colliders around the hole
+    /// - Logs all changes to console
+    ///
+    /// Attach this to the Basement GameObject. Runs after other setup scripts.
+    /// </summary>
+    public class DigShaftColliderSetup : MonoBehaviour
+    {
+        [Header("Settings")]
+        [SerializeField] private float holeMargin = 0.3f;
+        [SerializeField] private float colliderThickness = 0.25f;
+        [SerializeField] private bool runOnStart = true;
+        [SerializeField] private float startDelay = 0.3f; // Wait for other scripts
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+        [SerializeField] private bool drawGizmos = true;
+
+        private bool _initialized = false;
+        private GameObject _floorCollidersRoot;
+        private List<string> _changesLog = new List<string>();
+        private Vector3 _holeCenter;
+        private float _holeRadius;
+
+        private void Start()
+        {
+            if (runOnStart)
+            {
+                Invoke(nameof(SetupColliders), startDelay);
+            }
+        }
+
+        [ContextMenu("Setup Dig Shaft Colliders")]
+        public void SetupColliders()
+        {
+            if (_initialized)
+            {
+                Debug.Log("[DigShaftColliderSetup] Already initialized.");
+                return;
+            }
+
+            Debug.Log("[DigShaftColliderSetup] ========== STARTING COLLIDER SETUP ==========");
+            _changesLog.Clear();
+
+            // Step 1: Find and fix dig surface colliders
+            FixDigSurfaceColliders();
+
+            // Step 2: Fix or create floor hole
+            SetupFloorHole();
+
+            // Step 3: Log summary
+            LogSummary();
+
+            _initialized = true;
+            Debug.Log("[DigShaftColliderSetup] ========== SETUP COMPLETE ==========");
+        }
+
+        /// <summary>
+        /// Find all dig-related colliders and make them triggers.
+        /// </summary>
+        private void FixDigSurfaceColliders()
+        {
+            Debug.Log("[DigShaftColliderSetup] Step 1: Fixing dig surface colliders...");
+
+            // Find DigSurface
+            var digSurface = FindObjectOfType<Digging.DigSurface>();
+            if (digSurface != null)
+            {
+                Collider col = digSurface.GetComponent<Collider>();
+                if (col != null && !col.isTrigger)
+                {
+                    col.isTrigger = true;
+                    LogChange($"Set {digSurface.name} collider to trigger");
+                }
+
+                // Also check children (DigSurfaceVisual)
+                foreach (Transform child in digSurface.transform)
+                {
+                    Collider childCol = child.GetComponent<Collider>();
+                    if (childCol != null && !childCol.isTrigger)
+                    {
+                        // For MeshCollider, need to set convex first
+                        MeshCollider meshCol = childCol as MeshCollider;
+                        if (meshCol != null)
+                        {
+                            meshCol.convex = true;
+                        }
+                        childCol.isTrigger = true;
+                        LogChange($"Set {child.name} collider to trigger");
+                    }
+                }
+            }
+
+            // Find DigSurfaceDeformer directly
+            var deformers = FindObjectsOfType<Digging.DigSurfaceDeformer>();
+            foreach (var deformer in deformers)
+            {
+                Collider col = deformer.GetComponent<Collider>();
+                if (col != null && !col.isTrigger)
+                {
+                    MeshCollider meshCol = col as MeshCollider;
+                    if (meshCol != null)
+                    {
+                        meshCol.convex = true;
+                    }
+                    col.isTrigger = true;
+                    LogChange($"Set {deformer.name} collider to trigger");
+                }
+            }
+
+            // Find DigArea and check its colliders
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null)
+            {
+                foreach (Collider col in digArea.GetComponentsInChildren<Collider>())
+                {
+                    // Skip if it's part of the shaft walls
+                    if (col.gameObject.name.Contains("ShaftWall") || col.gameObject.name.Contains("ShaftFloor"))
+                        continue;
+
+                    if (!col.isTrigger)
+                    {
+                        MeshCollider meshCol = col as MeshCollider;
+                        if (meshCol != null)
+                        {
+                            meshCol.convex = true;
+                        }
+                        col.isTrigger = true;
+                        LogChange($"Set {col.gameObject.name} (in DigArea) collider to trigger");
+                    }
+                }
+            }
+
+            Debug.Log($"[DigShaftColliderSetup] Fixed {_changesLog.Count} dig surface colliders");
+        }
+
+        /// <summary>
+        /// Setup the floor hole by disabling original floor collider and creating frame colliders.
+        /// </summary>
+        private void SetupFloorHole()
+        {
+            Debug.Log("[DigShaftColliderSetup] Step 2: Setting up floor hole...");
+
+            // Find original BasementFloor
+            GameObject basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor == null)
+            {
+                // Check if already disabled by BasementFloorHoleSetup
+                var existingRoot = GameObject.Find("BasementFloorRoot");
+                if (existingRoot != null)
+                {
+                    LogChange("BasementFloorRoot already exists (floor hole created by BasementFloorHoleSetup)");
+
+                    // Just need to find hole center for gizmos
+                    FindHoleCenter();
+                    return;
+                }
+
+                Debug.LogWarning("[DigShaftColliderSetup] BasementFloor not found!");
+                return;
+            }
+
+            // Get floor dimensions
+            Vector3 floorPos = basementFloor.transform.position;
+            Vector3 floorScale = basementFloor.transform.localScale;
+            float floorY = floorPos.y;
+
+            // Find dig area center
+            if (!FindHoleCenter())
+            {
+                Debug.LogError("[DigShaftColliderSetup] Could not find dig area center!");
+                return;
+            }
+
+            // Check if BasementFloorRoot already exists
+            _floorCollidersRoot = GameObject.Find("FloorColliders");
+            if (_floorCollidersRoot != null)
+            {
+                LogChange("FloorColliders already exists, skipping creation");
+                return;
+            }
+
+            // Disable original floor collider (keep visual)
+            Collider originalCollider = basementFloor.GetComponent<Collider>();
+            if (originalCollider != null)
+            {
+                originalCollider.enabled = false;
+                LogChange("Disabled original BasementFloor collider");
+            }
+
+            // Create floor colliders container
+            _floorCollidersRoot = new GameObject("FloorColliders");
+            _floorCollidersRoot.transform.SetParent(basementFloor.transform);
+            _floorCollidersRoot.transform.localPosition = Vector3.zero;
+            _floorCollidersRoot.transform.localRotation = Quaternion.identity;
+
+            // Calculate hole bounds
+            float holeHalfSize = _holeRadius + holeMargin;
+
+            // Floor bounds
+            float floorHalfX = floorScale.x / 2f;
+            float floorHalfZ = floorScale.z / 2f;
+
+            // Hole bounds relative to floor center
+            float holeLocalX = _holeCenter.x - floorPos.x;
+            float holeLocalZ = _holeCenter.z - floorPos.z;
+
+            float holeMinX = holeLocalX - holeHalfSize;
+            float holeMaxX = holeLocalX + holeHalfSize;
+            float holeMinZ = holeLocalZ - holeHalfSize;
+            float holeMaxZ = holeLocalZ + holeHalfSize;
+
+            // Create 4 frame colliders
+            int collidersCreated = 0;
+
+            // North (positive Z)
+            if (holeMaxZ < floorHalfZ)
+            {
+                float depth = floorHalfZ - holeMaxZ;
+                float centerZ = holeMaxZ + depth / 2f;
+                CreateFrameCollider("FloorCollider_North",
+                    new Vector3(0, 0, centerZ),
+                    new Vector3(floorScale.x, colliderThickness, depth));
+                collidersCreated++;
+            }
+
+            // South (negative Z)
+            if (holeMinZ > -floorHalfZ)
+            {
+                float depth = holeMinZ - (-floorHalfZ);
+                float centerZ = -floorHalfZ + depth / 2f;
+                CreateFrameCollider("FloorCollider_South",
+                    new Vector3(0, 0, centerZ),
+                    new Vector3(floorScale.x, colliderThickness, depth));
+                collidersCreated++;
+            }
+
+            // East (positive X, between hole Z)
+            if (holeMaxX < floorHalfX)
+            {
+                float width = floorHalfX - holeMaxX;
+                float centerX = holeMaxX + width / 2f;
+                CreateFrameCollider("FloorCollider_East",
+                    new Vector3(centerX, 0, holeLocalZ),
+                    new Vector3(width, colliderThickness, holeHalfSize * 2));
+                collidersCreated++;
+            }
+
+            // West (negative X, between hole Z)
+            if (holeMinX > -floorHalfX)
+            {
+                float width = holeMinX - (-floorHalfX);
+                float centerX = -floorHalfX + width / 2f;
+                CreateFrameCollider("FloorCollider_West",
+                    new Vector3(centerX, 0, holeLocalZ),
+                    new Vector3(width, colliderThickness, holeHalfSize * 2));
+                collidersCreated++;
+            }
+
+            LogChange($"Created {collidersCreated} frame colliders around hole");
+            Debug.Log($"[DigShaftColliderSetup] Floor hole: center=({_holeCenter.x:F2}, {_holeCenter.z:F2}), radius={_holeRadius:F2}");
+        }
+
+        /// <summary>
+        /// Find the center and radius of the dig hole.
+        /// </summary>
+        private bool FindHoleCenter()
+        {
+            // Try DigSurfaceVisual first
+            var deformer = FindObjectOfType<Digging.DigSurfaceDeformer>();
+            if (deformer != null)
+            {
+                _holeCenter = deformer.transform.position;
+                _holeRadius = deformer.GetMeshSize() / 2f;
+                return true;
+            }
+
+            // Try DigSurface
+            var digSurface = FindObjectOfType<Digging.DigSurface>();
+            if (digSurface != null)
+            {
+                _holeCenter = digSurface.transform.position;
+                _holeRadius = 5f; // Default
+                return true;
+            }
+
+            // Try DigArea
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null)
+            {
+                _holeCenter = digArea.transform.position;
+                _holeRadius = 5f; // Default
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Create a single frame collider.
+        /// </summary>
+        private void CreateFrameCollider(string name, Vector3 localPos, Vector3 size)
+        {
+            GameObject colliderObj = new GameObject(name);
+            colliderObj.transform.SetParent(_floorCollidersRoot.transform);
+            colliderObj.transform.localPosition = localPos;
+            colliderObj.transform.localRotation = Quaternion.identity;
+
+            BoxCollider box = colliderObj.AddComponent<BoxCollider>();
+            box.size = size;
+            box.isTrigger = false; // Solid!
+
+            // Match parent layer
+            colliderObj.layer = _floorCollidersRoot.transform.parent.gameObject.layer;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DigShaftColliderSetup] Created {name}: localPos={localPos}, size={size}");
+            }
+        }
+
+        private void LogChange(string message)
+        {
+            _changesLog.Add(message);
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DigShaftColliderSetup] {message}");
+            }
+        }
+
+        private void LogSummary()
+        {
+            Debug.Log("[DigShaftColliderSetup] ===== SUMMARY =====");
+            Debug.Log($"[DigShaftColliderSetup] Total changes: {_changesLog.Count}");
+
+            foreach (string change in _changesLog)
+            {
+                Debug.Log($"  - {change}");
+            }
+
+            Debug.Log($"[DigShaftColliderSetup] Hole center: ({_holeCenter.x:F2}, {_holeCenter.z:F2})");
+            Debug.Log($"[DigShaftColliderSetup] Hole radius: {_holeRadius:F2} + margin {holeMargin:F2} = {_holeRadius + holeMargin:F2}");
+            Debug.Log("[DigShaftColliderSetup] Player should now be able to walk into the shaft!");
+        }
+
+        [ContextMenu("Reset Collider Setup")]
+        public void ResetSetup()
+        {
+            if (_floorCollidersRoot != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_floorCollidersRoot);
+                else
+                    DestroyImmediate(_floorCollidersRoot);
+                _floorCollidersRoot = null;
+            }
+
+            // Re-enable original floor collider
+            GameObject basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor != null)
+            {
+                Collider col = basementFloor.GetComponent<Collider>();
+                if (col != null)
+                {
+                    col.enabled = true;
+                }
+            }
+
+            _initialized = false;
+            _changesLog.Clear();
+            Debug.Log("[DigShaftColliderSetup] Reset complete.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (!drawGizmos) return;
+
+            // Draw hole
+            if (_holeRadius > 0)
+            {
+                Gizmos.color = Color.red;
+                Vector3 holePos = new Vector3(_holeCenter.x, _holeCenter.y + 0.1f, _holeCenter.z);
+                DrawGizmoCircle(holePos, _holeRadius + holeMargin, 32);
+
+                Gizmos.color = Color.yellow;
+                Gizmos.DrawWireSphere(holePos, 0.5f);
+            }
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

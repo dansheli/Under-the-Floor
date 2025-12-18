@@ -1,0 +1,301 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// DEPRECATED - Use BasementFloorHoleSetup instead.
+    /// Replaces the solid basement floor with a floor that has a central opening
+    /// aligned with the dig area. Creates 4 floor pieces around the hole.
+    /// </summary>
+    public class BasementFloorSetup : MonoBehaviour
+    {
+        [Header("System Control")]
+        [Tooltip("DEPRECATED: Use BasementFloorHoleSetup instead. This script is disabled by default.")]
+        [SerializeField] private bool disableThisScript = true;
+
+        [Header("Hole Settings")]
+        [Tooltip("Size of the hole opening. Should match DigSurfaceVisual size.")]
+        [SerializeField] private Vector2 holeSize = new Vector2(5.5f, 5.5f);
+
+        [Tooltip("Center of the hole in world XZ coordinates.")]
+        [SerializeField] private Vector2 holeCenter = Vector2.zero;
+
+        [Tooltip("Extra margin around the dig area for the hole.")]
+        [SerializeField] private float holeMargin = 0.25f;
+
+        [Header("Floor Settings")]
+        [Tooltip("Total floor size (should match original BasementFloor).")]
+        [SerializeField] private Vector2 floorSize = new Vector2(15f, 15f);
+
+        [Tooltip("Floor thickness.")]
+        [SerializeField] private float floorThickness = 0.2f;
+
+        [Tooltip("Floor Y position.")]
+        [SerializeField] private float floorY = -3.1f;
+
+        [Header("References")]
+        [Tooltip("Original basement floor to disable. If null, will search for 'BasementFloor'.")]
+        [SerializeField] private GameObject originalFloor;
+
+        [Tooltip("DigSurface to align with. If null, will search for 'DigArea' or 'DigSurface'.")]
+        [SerializeField] private Transform digAreaTransform;
+
+        [Header("Visual")]
+        [SerializeField] private Color floorColor = new Color(0.4f, 0.35f, 0.3f, 1f);
+
+        private GameObject floorRoot;
+        private bool isSetup = false;
+
+        private void Start()
+        {
+            if (disableThisScript)
+            {
+                Debug.Log("[BasementFloorSetup] DEPRECATED - This script is disabled. Use BasementFloorHoleSetup instead.");
+                return;
+            }
+            SetupFloorWithHole();
+        }
+
+        /// <summary>
+        /// Creates the floor with a hole. Can be called manually or from Start().
+        /// </summary>
+        [ContextMenu("Setup Floor With Hole")]
+        public void SetupFloorWithHole()
+        {
+            if (isSetup)
+            {
+                Debug.Log("[BasementFloorSetup] Floor already set up, skipping.");
+                return;
+            }
+
+            // Find original floor if not assigned
+            if (originalFloor == null)
+            {
+                originalFloor = GameObject.Find("BasementFloor");
+                if (originalFloor == null)
+                {
+                    // Try finding under Basement parent
+                    GameObject basement = GameObject.Find("Basement");
+                    if (basement != null)
+                    {
+                        Transform floorTransform = basement.transform.Find("BasementFloor");
+                        if (floorTransform != null)
+                        {
+                            originalFloor = floorTransform.gameObject;
+                        }
+                    }
+                }
+            }
+
+            // Find dig area if not assigned
+            if (digAreaTransform == null)
+            {
+                GameObject digArea = GameObject.Find("DigArea");
+                if (digArea == null)
+                {
+                    digArea = GameObject.Find("DigSurface");
+                }
+                if (digArea != null)
+                {
+                    digAreaTransform = digArea.transform;
+                }
+            }
+
+            // Get hole center from dig area position
+            if (digAreaTransform != null)
+            {
+                holeCenter = new Vector2(digAreaTransform.position.x, digAreaTransform.position.z);
+                Debug.Log($"[BasementFloorSetup] Aligned hole center to DigArea at ({holeCenter.x}, {holeCenter.y})");
+            }
+
+            // Get original floor properties if found
+            if (originalFloor != null)
+            {
+                floorY = originalFloor.transform.position.y;
+                Vector3 scale = originalFloor.transform.localScale;
+                floorSize = new Vector2(scale.x, scale.z);
+                floorThickness = scale.y;
+
+                // Get material color from original floor
+                Renderer originalRenderer = originalFloor.GetComponent<Renderer>();
+                if (originalRenderer != null && originalRenderer.sharedMaterial != null)
+                {
+                    floorColor = originalRenderer.sharedMaterial.color;
+                }
+
+                Debug.Log($"[BasementFloorSetup] Found original floor: pos.y={floorY}, size=({floorSize.x}, {floorSize.y}), thickness={floorThickness}");
+            }
+
+            // Create new floor root
+            CreateFloorWithHole();
+
+            // Disable original floor
+            if (originalFloor != null)
+            {
+                originalFloor.SetActive(false);
+                Debug.Log($"[BasementFloorSetup] Disabled original BasementFloor at {originalFloor.transform.position}");
+            }
+
+            isSetup = true;
+            Debug.Log("[BasementFloorSetup] Floor with hole setup complete.");
+        }
+
+        private void CreateFloorWithHole()
+        {
+            // Create root object
+            floorRoot = new GameObject("BasementFloorRoot");
+            floorRoot.transform.position = new Vector3(0, floorY, 0);
+            floorRoot.transform.rotation = Quaternion.identity;
+
+            // Calculate hole bounds with margin
+            float effectiveHoleSizeX = holeSize.x + holeMargin * 2;
+            float effectiveHoleSizeZ = holeSize.y + holeMargin * 2;
+
+            float holeMinX = holeCenter.x - effectiveHoleSizeX / 2;
+            float holeMaxX = holeCenter.x + effectiveHoleSizeX / 2;
+            float holeMinZ = holeCenter.y - effectiveHoleSizeZ / 2;
+            float holeMaxZ = holeCenter.y + effectiveHoleSizeZ / 2;
+
+            float floorMinX = -floorSize.x / 2;
+            float floorMaxX = floorSize.x / 2;
+            float floorMinZ = -floorSize.y / 2;
+            float floorMaxZ = floorSize.y / 2;
+
+            // Create floor material
+            Material floorMaterial = CreateFloorMaterial();
+
+            // Create 4 floor pieces around the hole
+            // North piece (positive Z)
+            if (holeMaxZ < floorMaxZ)
+            {
+                float sizeZ = floorMaxZ - holeMaxZ;
+                float centerZ = holeMaxZ + sizeZ / 2;
+                CreateFloorPiece("Floor_North", floorMaterial,
+                    new Vector3(0, 0, centerZ),
+                    new Vector3(floorSize.x, floorThickness, sizeZ));
+            }
+
+            // South piece (negative Z)
+            if (holeMinZ > floorMinZ)
+            {
+                float sizeZ = holeMinZ - floorMinZ;
+                float centerZ = floorMinZ + sizeZ / 2;
+                CreateFloorPiece("Floor_South", floorMaterial,
+                    new Vector3(0, 0, centerZ),
+                    new Vector3(floorSize.x, floorThickness, sizeZ));
+            }
+
+            // East piece (positive X, between hole Z bounds)
+            if (holeMaxX < floorMaxX)
+            {
+                float sizeX = floorMaxX - holeMaxX;
+                float centerX = holeMaxX + sizeX / 2;
+                float sizeZ = effectiveHoleSizeZ;
+                float centerZ = holeCenter.y;
+                CreateFloorPiece("Floor_East", floorMaterial,
+                    new Vector3(centerX, 0, centerZ),
+                    new Vector3(sizeX, floorThickness, sizeZ));
+            }
+
+            // West piece (negative X, between hole Z bounds)
+            if (holeMinX > floorMinX)
+            {
+                float sizeX = holeMinX - floorMinX;
+                float centerX = floorMinX + sizeX / 2;
+                float sizeZ = effectiveHoleSizeZ;
+                float centerZ = holeCenter.y;
+                CreateFloorPiece("Floor_West", floorMaterial,
+                    new Vector3(centerX, 0, centerZ),
+                    new Vector3(sizeX, floorThickness, sizeZ));
+            }
+
+            Debug.Log($"[BasementFloorSetup] Created floor pieces. Hole: center=({holeCenter.x}, {holeCenter.y}), size=({effectiveHoleSizeX}, {effectiveHoleSizeZ})");
+        }
+
+        private void CreateFloorPiece(string name, Material material, Vector3 localPosition, Vector3 scale)
+        {
+            GameObject piece = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            piece.name = name;
+            piece.transform.SetParent(floorRoot.transform, false);
+            piece.transform.localPosition = localPosition;
+            piece.transform.localScale = scale;
+
+            // Set layer to Default (not diggable)
+            piece.layer = LayerMask.NameToLayer("Default");
+
+            // Apply material
+            Renderer renderer = piece.GetComponent<Renderer>();
+            if (renderer != null && material != null)
+            {
+                renderer.material = material;
+            }
+
+            // BoxCollider is already added by CreatePrimitive
+            BoxCollider collider = piece.GetComponent<BoxCollider>();
+            if (collider != null)
+            {
+                collider.isTrigger = false; // Solid for walking
+            }
+
+            Debug.Log($"[BasementFloorSetup] Created {name}: pos={localPosition}, scale={scale}");
+        }
+
+        private Material CreateFloorMaterial()
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+            {
+                shader = Shader.Find("Standard");
+            }
+
+            Material mat = new Material(shader);
+            mat.SetColor("_BaseColor", floorColor);
+            mat.color = floorColor;
+            mat.SetFloat("_Smoothness", 0.2f);
+
+            return mat;
+        }
+
+        /// <summary>
+        /// Removes the floor pieces and re-enables the original floor.
+        /// </summary>
+        [ContextMenu("Reset Floor")]
+        public void ResetFloor()
+        {
+            if (floorRoot != null)
+            {
+                DestroyImmediate(floorRoot);
+                floorRoot = null;
+            }
+
+            if (originalFloor != null)
+            {
+                originalFloor.SetActive(true);
+            }
+
+            isSetup = false;
+            Debug.Log("[BasementFloorSetup] Floor reset to original.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw hole bounds
+            float effectiveHoleSizeX = holeSize.x + holeMargin * 2;
+            float effectiveHoleSizeZ = holeSize.y + holeMargin * 2;
+
+            Vector3 holeWorldCenter = new Vector3(holeCenter.x, floorY + 0.1f, holeCenter.y);
+
+            // Hole outline
+            Gizmos.color = Color.red;
+            Gizmos.DrawWireCube(holeWorldCenter, new Vector3(effectiveHoleSizeX, 0.1f, effectiveHoleSizeZ));
+
+            // Floor outline
+            Gizmos.color = Color.green;
+            Gizmos.DrawWireCube(new Vector3(0, floorY, 0), new Vector3(floorSize.x, floorThickness, floorSize.y));
+
+            // Hole center marker
+            Gizmos.color = Color.yellow;
+            Gizmos.DrawSphere(holeWorldCenter, 0.2f);
+        }
+    }
+}

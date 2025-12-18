@@ -1,0 +1,714 @@
+using UnityEngine;
+using System.Collections.Generic;
+using UnderTheFloor.Managers;
+using UnderTheFloor.Underground;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// OLD GRID SYSTEM - Disabled by default.
+    /// The new shaft-based digging system uses DigSurface + DigSurfaceDeformer instead.
+    /// This class is kept for potential future use but visual tile spawning is disabled.
+    /// </summary>
+    public class DigGridManager : MonoBehaviour
+    {
+        [Header("System Control")]
+        [Tooltip("Master switch to disable all grid tile spawning. Set to true to use new shaft system.")]
+        [SerializeField] private bool disableGridSystem = true; // DISABLED by default - use new shaft system
+
+        [Header("Grid Settings")]
+        [SerializeField] private int gridWidth = 10;
+        [SerializeField] private int gridLength = 10;
+        [SerializeField] private int gridDepth = 20;
+        [SerializeField] private float tileSize = 1f;
+
+        [Header("Spawn Settings")]
+        [SerializeField] private Transform digAreaOrigin; // Optional transform to define dig area position
+        [SerializeField] private Vector3 gridOriginOffset = new Vector3(-5f, 0f, -5f); // XZ offset for centering the 10x10 grid
+        [SerializeField] private float floorYPosition = -3f; // Y position of the basement floor surface
+        [SerializeField] private float gridBelowFloorOffset = 0.5f; // How far below the floor the TOP layer should be
+        [SerializeField] private int initialVisibleLayers = 1; // Start with first layer visible so players can see dig area
+        [SerializeField] private int loadAheadLayers = 2;
+
+        [Header("Debug Visualization")]
+        [SerializeField] private bool drawDebugGizmos = true; // Draw grid bounds in editor
+        [SerializeField] private Color gizmoColor = new Color(0.5f, 0.3f, 0.1f, 0.5f);
+
+        [Header("Prefabs")]
+        [SerializeField] private GameObject diggableTilePrefab;
+        [SerializeField] private GameObject dugTilePrefab;
+
+        [Header("Materials by Layer")]
+        [SerializeField] private Material soilMaterial;
+        [SerializeField] private Material clayMaterial;
+        [SerializeField] private Material rockMaterial;
+        [SerializeField] private Material metalMaterial;
+        [SerializeField] private Material ruinsMaterial;
+
+        [Header("Optimization")]
+        [SerializeField] private bool useObjectPooling = true;
+        [SerializeField] private int poolSize = 500;
+        [SerializeField] private bool cullDistantTiles = true;
+        [SerializeField] private float cullDistance = 15f;
+
+        public static DigGridManager Instance { get; private set; }
+
+        // 3D array to store tile references
+        private GridTile[,,] grid;
+        private Queue<GameObject> tilePool = new Queue<GameObject>();
+        private List<GameObject> activeTiles = new List<GameObject>();
+
+        private DepthManager depthManager;
+        private UndergroundLayerManager layerManager;
+        private Transform playerTransform;
+        private int currentDeepestLoadedLayer = 0;
+
+        public int GridWidth => gridWidth;
+        public int GridLength => gridLength;
+        public int GridDepth => gridDepth;
+        public float TileSize => tileSize;
+
+        /// <summary>
+        /// Gets the calculated grid origin based on floor position.
+        /// The grid origin is where the TOP layer (y=0) of the grid starts - BELOW the floor.
+        /// </summary>
+        private Vector3 GridOrigin
+        {
+            get
+            {
+                float gridTopY = floorYPosition - gridBelowFloorOffset;
+
+                if (digAreaOrigin != null)
+                {
+                    // Use digAreaOrigin for XZ, but calculate Y based on floor position
+                    return new Vector3(
+                        digAreaOrigin.position.x + gridOriginOffset.x,
+                        gridTopY,
+                        digAreaOrigin.position.z + gridOriginOffset.z
+                    );
+                }
+                // Fallback: use offset for XZ, floor-based Y
+                return new Vector3(gridOriginOffset.x, gridTopY, gridOriginOffset.z);
+            }
+        }
+
+        private void Awake()
+        {
+            if (Instance == null)
+            {
+                Instance = this;
+            }
+            else
+            {
+                Destroy(gameObject);
+                return;
+            }
+
+            // If grid system is disabled, skip all initialization
+            if (disableGridSystem)
+            {
+                Debug.Log("[DigGridManager] Grid system DISABLED - using new shaft-based digging instead.");
+                // Still clean up any old tiles that might exist
+                CleanupStaticDiggableArea();
+                return;
+            }
+
+            // CRITICAL: Clean up any static DiggableArea FIRST before anything else
+            // This prevents the room from being filled with pre-placed tiles
+            CleanupStaticDiggableArea();
+
+            InitializeGrid();
+
+            if (useObjectPooling)
+            {
+                InitializePool();
+            }
+        }
+
+        private void Start()
+        {
+            // Skip all initialization if grid system is disabled
+            if (disableGridSystem) return;
+
+            depthManager = DepthManager.Instance;
+            layerManager = UndergroundLayerManager.Instance;
+
+            // Find player
+            GameObject player = GameObject.FindGameObjectWithTag("Player");
+            if (player != null)
+            {
+                playerTransform = player.transform;
+            }
+
+            // Try to find digAreaOrigin if not assigned
+            if (digAreaOrigin == null)
+            {
+                GameObject digArea = GameObject.Find("DigArea");
+                if (digArea != null)
+                {
+                    digAreaOrigin = digArea.transform;
+                    Debug.Log($"[DigGridManager] Found DigArea at {digAreaOrigin.position}");
+                }
+            }
+
+            // Note: CleanupStaticDiggableArea is called in Awake to ensure it runs before scene is visible
+
+            // Generate initial layers (if any) - typically 0 to keep room clear
+            if (initialVisibleLayers > 0)
+            {
+                GenerateInitialLayers();
+            }
+
+            // Subscribe to depth changes
+            if (depthManager != null)
+            {
+                depthManager.OnDepthChanged.AddListener(OnDepthChanged);
+            }
+
+            Debug.Log($"[DigGridManager] Initialized. GridOrigin: {GridOrigin}, FloorY: {floorYPosition}, InitialLayers: {initialVisibleLayers}");
+        }
+
+        /// <summary>
+        /// Cleanup any static DiggableArea that might have been placed in the scene editor.
+        /// This DESTROYS all pre-existing dig tiles to ensure no visible cubes in the room.
+        /// </summary>
+        private void CleanupStaticDiggableArea()
+        {
+            int destroyedCount = 0;
+
+            // Find and DESTROY any existing DiggableTile objects that aren't children of this manager
+            DiggableTile[] existingTiles = FindObjectsOfType<DiggableTile>(true);
+            foreach (DiggableTile tile in existingTiles)
+            {
+                if (tile != null && tile.transform.parent != transform)
+                {
+                    Debug.Log($"[DigGridManager] DESTROYING pre-existing DiggableTile: {tile.gameObject.name}");
+                    DestroyImmediate(tile.gameObject);
+                    destroyedCount++;
+                }
+            }
+
+            // Find ALL objects named "DiggableArea" and DESTROY them (along with children)
+            GameObject[] allObjects = FindObjectsOfType<GameObject>(true); // Include inactive
+            foreach (GameObject obj in allObjects)
+            {
+                if (obj != null && obj.name == "DiggableArea" && obj != gameObject)
+                {
+                    Debug.Log($"[DigGridManager] DESTROYING static DiggableArea: {obj.name} (had {obj.transform.childCount} children)");
+                    DestroyImmediate(obj);
+                    destroyedCount++;
+                }
+            }
+
+            // Also destroy any objects with names matching tile patterns
+            allObjects = FindObjectsOfType<GameObject>(true);
+            foreach (GameObject obj in allObjects)
+            {
+                if (obj != null && obj.name.StartsWith("DiggableTile_") && obj.transform.parent != transform)
+                {
+                    Debug.Log($"[DigGridManager] DESTROYING orphan tile: {obj.name}");
+                    DestroyImmediate(obj);
+                    destroyedCount++;
+                }
+            }
+
+            if (destroyedCount > 0)
+            {
+                Debug.Log($"[DigGridManager] Cleanup complete. Destroyed {destroyedCount} pre-existing objects.");
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (depthManager != null)
+            {
+                depthManager.OnDepthChanged.RemoveListener(OnDepthChanged);
+            }
+        }
+
+        private void Update()
+        {
+            if (disableGridSystem) return;
+
+            if (cullDistantTiles && playerTransform != null)
+            {
+                UpdateTileVisibility();
+            }
+        }
+
+        private void InitializeGrid()
+        {
+            grid = new GridTile[gridWidth, gridDepth, gridLength];
+        }
+
+        private void InitializePool()
+        {
+            for (int i = 0; i < poolSize; i++)
+            {
+                GameObject tile = CreateTileObject();
+                tile.SetActive(false);
+                tilePool.Enqueue(tile);
+            }
+
+            Debug.Log($"[DigGridManager] Initialized pool with {poolSize} tiles");
+        }
+
+        private GameObject CreateTileObject()
+        {
+            if (diggableTilePrefab != null)
+            {
+                GameObject tile = Instantiate(diggableTilePrefab, transform);
+                return tile;
+            }
+
+            // Create a default cube tile
+            GameObject defaultTile = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            defaultTile.transform.parent = transform;
+            defaultTile.transform.localScale = Vector3.one * tileSize * 0.95f;
+
+            // Add DiggableTile component if not present
+            if (defaultTile.GetComponent<DiggableTile>() == null)
+            {
+                defaultTile.AddComponent<DiggableTile>();
+            }
+
+            // Set layer for raycasting
+            int diggableLayer = LayerMask.NameToLayer("Diggable");
+            if (diggableLayer == -1)
+            {
+                // Try "Interactable" layer as fallback
+                diggableLayer = LayerMask.NameToLayer("Interactable");
+            }
+            if (diggableLayer == -1)
+            {
+                diggableLayer = 0; // Default layer if neither exists
+            }
+            defaultTile.layer = diggableLayer;
+
+            return defaultTile;
+        }
+
+        private void GenerateInitialLayers()
+        {
+            for (int y = 0; y < initialVisibleLayers && y < gridDepth; y++)
+            {
+                GenerateLayer(y);
+            }
+
+            currentDeepestLoadedLayer = initialVisibleLayers - 1;
+            Debug.Log($"[DigGridManager] Generated {initialVisibleLayers} initial layers");
+        }
+
+        private void GenerateLayer(int layerY)
+        {
+            for (int x = 0; x < gridWidth; x++)
+            {
+                for (int z = 0; z < gridLength; z++)
+                {
+                    CreateTileAt(x, layerY, z);
+                }
+            }
+        }
+
+        private void CreateTileAt(int x, int y, int z)
+        {
+            // Calculate world position
+            Vector3 worldPos = GridToWorldPosition(x, y, z);
+
+            // Get tile from pool or create new
+            GameObject tileObj;
+            if (useObjectPooling && tilePool.Count > 0)
+            {
+                tileObj = tilePool.Dequeue();
+                tileObj.SetActive(true);
+            }
+            else
+            {
+                tileObj = CreateTileObject();
+            }
+
+            tileObj.transform.position = worldPos;
+            tileObj.name = $"Tile_{x}_{y}_{z}";
+
+            // Get or add DiggableTile component
+            DiggableTile diggable = tileObj.GetComponent<DiggableTile>();
+            if (diggable == null)
+            {
+                diggable = tileObj.AddComponent<DiggableTile>();
+            }
+
+            // Calculate actual depth for this tile
+            float tileDepth = y * tileSize;
+
+            // Apply material based on depth/layer
+            ApplyLayerMaterial(tileObj, tileDepth);
+
+            // Store in grid
+            grid[x, y, z] = new GridTile
+            {
+                gridPosition = new Vector3Int(x, y, z),
+                worldPosition = worldPos,
+                gameObject = tileObj,
+                isDug = false,
+                depth = tileDepth
+            };
+
+            activeTiles.Add(tileObj);
+        }
+
+        private void ApplyLayerMaterial(GameObject tile, float depth)
+        {
+            MeshRenderer renderer = tile.GetComponent<MeshRenderer>();
+            if (renderer == null) return;
+
+            // Determine layer based on depth
+            int layerIndex = 1;
+            if (layerManager != null)
+            {
+                UndergroundLayer layer = layerManager.GetLayerAtDepth(depth);
+                if (layer != null)
+                {
+                    layerIndex = layer.layerIndex;
+
+                    // Use layer's tile material if available
+                    if (layer.tileMaterial != null)
+                    {
+                        renderer.material = layer.tileMaterial;
+                        return;
+                    }
+                }
+            }
+            else if (depthManager != null)
+            {
+                layerIndex = depthManager.GetLayerAtDepth(depth);
+            }
+
+            // Apply default material based on layer
+            Material mat = layerIndex switch
+            {
+                1 => soilMaterial,
+                2 => clayMaterial,
+                3 => rockMaterial,
+                4 => metalMaterial,
+                5 => ruinsMaterial,
+                _ => soilMaterial
+            };
+
+            if (mat != null)
+            {
+                renderer.material = mat;
+            }
+            else
+            {
+                // Create a colored material as fallback
+                renderer.material.color = GetLayerColor(layerIndex);
+            }
+        }
+
+        private Color GetLayerColor(int layer)
+        {
+            return layer switch
+            {
+                1 => new Color(0.45f, 0.3f, 0.15f),   // Soil - brown
+                2 => new Color(0.6f, 0.45f, 0.3f),   // Clay - tan
+                3 => new Color(0.35f, 0.35f, 0.35f), // Rock - gray
+                4 => new Color(0.4f, 0.35f, 0.3f),   // Metal - dark tan/gray
+                5 => new Color(0.2f, 0.15f, 0.25f),  // Ruins - dark purple
+                _ => new Color(0.45f, 0.3f, 0.15f)
+            };
+        }
+
+        private void OnDepthChanged(float newDepth)
+        {
+            // Calculate which layer should be loaded
+            int targetLayer = Mathf.FloorToInt(newDepth / tileSize) + loadAheadLayers;
+
+            // Generate new layers if needed
+            while (currentDeepestLoadedLayer < targetLayer && currentDeepestLoadedLayer < gridDepth - 1)
+            {
+                currentDeepestLoadedLayer++;
+                GenerateLayer(currentDeepestLoadedLayer);
+                Debug.Log($"[DigGridManager] Generated layer {currentDeepestLoadedLayer}");
+            }
+        }
+
+        private void UpdateTileVisibility()
+        {
+            Vector3 playerPos = playerTransform.position;
+
+            foreach (var tile in activeTiles)
+            {
+                if (tile == null) continue;
+
+                float distance = Vector3.Distance(tile.transform.position, playerPos);
+                bool shouldBeVisible = distance <= cullDistance;
+
+                if (tile.activeSelf != shouldBeVisible)
+                {
+                    tile.SetActive(shouldBeVisible);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Convert grid coordinates to world position.
+        /// </summary>
+        public Vector3 GridToWorldPosition(int x, int y, int z)
+        {
+            return GridOrigin + new Vector3(
+                x * tileSize,
+                -y * tileSize, // Y is inverted (going down)
+                z * tileSize
+            );
+        }
+
+        /// <summary>
+        /// Convert world position to grid coordinates.
+        /// </summary>
+        public Vector3Int WorldToGridPosition(Vector3 worldPos)
+        {
+            Vector3 localPos = worldPos - GridOrigin;
+            return new Vector3Int(
+                Mathf.RoundToInt(localPos.x / tileSize),
+                Mathf.RoundToInt(-localPos.y / tileSize), // Y is inverted
+                Mathf.RoundToInt(localPos.z / tileSize)
+            );
+        }
+
+        /// <summary>
+        /// Get tile at grid position.
+        /// </summary>
+        public GridTile GetTileAt(int x, int y, int z)
+        {
+            if (x < 0 || x >= gridWidth || y < 0 || y >= gridDepth || z < 0 || z >= gridLength)
+                return null;
+
+            return grid[x, y, z];
+        }
+
+        /// <summary>
+        /// Get tile at world position.
+        /// </summary>
+        public GridTile GetTileAtWorldPosition(Vector3 worldPos)
+        {
+            Vector3Int gridPos = WorldToGridPosition(worldPos);
+            return GetTileAt(gridPos.x, gridPos.y, gridPos.z);
+        }
+
+        /// <summary>
+        /// Mark a tile as dug and handle adjacent tile visibility.
+        /// </summary>
+        public void DigTile(int x, int y, int z)
+        {
+            GridTile tile = GetTileAt(x, y, z);
+            if (tile == null || tile.isDug) return;
+
+            tile.isDug = true;
+
+            // Replace with dug visual
+            if (tile.gameObject != null)
+            {
+                if (dugTilePrefab != null)
+                {
+                    // Replace with dug tile prefab
+                    Vector3 pos = tile.worldPosition;
+                    Destroy(tile.gameObject);
+
+                    GameObject dugObj = Instantiate(dugTilePrefab, pos, Quaternion.identity, transform);
+                    tile.gameObject = dugObj;
+                }
+                else
+                {
+                    // Just hide the tile
+                    tile.gameObject.SetActive(false);
+                }
+
+                activeTiles.Remove(tile.gameObject);
+            }
+
+            // Reveal adjacent tiles (especially the one below)
+            RevealAdjacentTiles(x, y, z);
+        }
+
+        private void RevealAdjacentTiles(int x, int y, int z)
+        {
+            // Reveal tile below if it exists
+            if (y + 1 < gridDepth)
+            {
+                GridTile below = GetTileAt(x, y + 1, z);
+                if (below == null)
+                {
+                    CreateTileAt(x, y + 1, z);
+                }
+            }
+
+            // Could also reveal diagonal tiles for more natural digging
+            // For now, just the tile below
+        }
+
+        /// <summary>
+        /// Check if player can dig in a specific direction from a position.
+        /// </summary>
+        public bool CanDigInDirection(Vector3 fromPos, Vector3 direction)
+        {
+            Vector3 targetPos = fromPos + direction * tileSize;
+            GridTile tile = GetTileAtWorldPosition(targetPos);
+
+            return tile != null && !tile.isDug;
+        }
+
+        /// <summary>
+        /// Get neighboring tiles that can be dug.
+        /// </summary>
+        public List<GridTile> GetDiggableNeighbors(int x, int y, int z)
+        {
+            List<GridTile> neighbors = new List<GridTile>();
+
+            // Check all 6 directions
+            Vector3Int[] directions = new Vector3Int[]
+            {
+                new Vector3Int(1, 0, 0),
+                new Vector3Int(-1, 0, 0),
+                new Vector3Int(0, 1, 0),  // Down
+                new Vector3Int(0, -1, 0), // Up
+                new Vector3Int(0, 0, 1),
+                new Vector3Int(0, 0, -1)
+            };
+
+            foreach (var dir in directions)
+            {
+                GridTile neighbor = GetTileAt(x + dir.x, y + dir.y, z + dir.z);
+                if (neighbor != null && !neighbor.isDug)
+                {
+                    neighbors.Add(neighbor);
+                }
+            }
+
+            return neighbors;
+        }
+
+        /// <summary>
+        /// Clear all tiles and reset grid.
+        /// </summary>
+        public void ResetGrid()
+        {
+            // Return all tiles to pool
+            foreach (var tile in activeTiles)
+            {
+                if (tile != null)
+                {
+                    tile.SetActive(false);
+                    if (useObjectPooling)
+                    {
+                        tilePool.Enqueue(tile);
+                    }
+                    else
+                    {
+                        Destroy(tile);
+                    }
+                }
+            }
+
+            activeTiles.Clear();
+            InitializeGrid();
+            currentDeepestLoadedLayer = 0;
+            if (initialVisibleLayers > 0)
+            {
+                GenerateInitialLayers();
+            }
+        }
+
+        /// <summary>
+        /// Expose the first layer of tiles for digging. Call this when player enters dig area.
+        /// </summary>
+        public void ExposeFirstLayer()
+        {
+            if (currentDeepestLoadedLayer < 0)
+            {
+                GenerateLayer(0);
+                currentDeepestLoadedLayer = 0;
+                Debug.Log("[DigGridManager] First layer exposed for digging");
+            }
+        }
+
+        /// <summary>
+        /// Get the world Y position of the top of the dig grid (just below floor)
+        /// </summary>
+        public float GetGridTopY()
+        {
+            return GridOrigin.y;
+        }
+
+#if UNITY_EDITOR
+        private void OnDrawGizmos()
+        {
+            if (!drawDebugGizmos) return;
+
+            // Calculate grid bounds
+            Vector3 origin = GridOrigin;
+            float width = gridWidth * tileSize;
+            float length = gridLength * tileSize;
+            float depth = gridDepth * tileSize;
+
+            // Draw the grid volume (underground)
+            Gizmos.color = gizmoColor;
+
+            // Top face (closest to floor)
+            Vector3 topCenter = origin + new Vector3(width / 2f, 0, length / 2f);
+            Gizmos.DrawWireCube(topCenter, new Vector3(width, 0.1f, length));
+
+            // Draw vertical edges to show depth
+            Gizmos.color = new Color(gizmoColor.r, gizmoColor.g, gizmoColor.b, 0.3f);
+            Vector3[] corners = new Vector3[]
+            {
+                origin,
+                origin + new Vector3(width, 0, 0),
+                origin + new Vector3(width, 0, length),
+                origin + new Vector3(0, 0, length)
+            };
+
+            foreach (var corner in corners)
+            {
+                Gizmos.DrawLine(corner, corner + Vector3.down * depth);
+            }
+
+            // Draw bottom face
+            Vector3 bottomCenter = origin + new Vector3(width / 2f, -depth, length / 2f);
+            Gizmos.DrawWireCube(bottomCenter, new Vector3(width, 0.1f, length));
+
+            // Draw label showing floor and grid positions
+            UnityEditor.Handles.color = Color.yellow;
+            UnityEditor.Handles.Label(origin + Vector3.up * 0.5f, $"Grid Top Y: {origin.y:F1}\nFloor Y: {floorYPosition:F1}");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (!drawDebugGizmos) return;
+
+            // Draw more detailed grid when selected
+            Gizmos.color = new Color(1f, 1f, 0f, 0.3f);
+            Vector3 origin = GridOrigin;
+
+            // Draw first layer tile positions
+            for (int x = 0; x < gridWidth; x++)
+            {
+                for (int z = 0; z < gridLength; z++)
+                {
+                    Vector3 tilePos = origin + new Vector3(x * tileSize + tileSize / 2f, -tileSize / 2f, z * tileSize + tileSize / 2f);
+                    Gizmos.DrawWireCube(tilePos, Vector3.one * tileSize * 0.9f);
+                }
+            }
+        }
+#endif
+    }
+
+    [System.Serializable]
+    public class GridTile
+    {
+        public Vector3Int gridPosition;
+        public Vector3 worldPosition;
+        public GameObject gameObject;
+        public bool isDug;
+        public float depth;
+    }
+}

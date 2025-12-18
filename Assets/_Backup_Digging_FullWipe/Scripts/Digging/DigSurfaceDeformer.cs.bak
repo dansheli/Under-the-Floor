@@ -1,0 +1,391 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Deforms a subdivided plane mesh to create an organic-looking digging hole.
+    /// Attach to the DigSurfaceVisual GameObject.
+    /// Subscribes to DepthManager.OnDepthNormalizedChanged to update the hole depth.
+    /// </summary>
+    [RequireComponent(typeof(MeshFilter))]
+    [RequireComponent(typeof(MeshRenderer))]
+    public class DigSurfaceDeformer : MonoBehaviour
+    {
+        [Header("Hole Settings")]
+        [SerializeField] private float holeRadius = 1.2f;
+        [SerializeField] private float maxDepth = 4f;
+        [SerializeField] private float edgeSoftness = 0.5f;
+
+        [Header("Noise Settings")]
+        [SerializeField] private float noiseAmplitude = 0.15f;
+        [SerializeField] private float noiseScale = 2.5f;
+        [SerializeField] private float noiseSeed = 0f;
+
+        [Header("Mesh Generation")]
+        [SerializeField] private int meshSubdivisions = 20;
+        [SerializeField] private float meshSize = 5f;
+        [SerializeField] private Vector2 holeCenter = Vector2.zero;
+
+        [Header("Debug")]
+        [SerializeField] private bool logDepthChanges = true;
+
+        private MeshFilter meshFilter;
+        private Mesh deformableMesh;
+        private Vector3[] originalVertices;
+        private Vector3[] workingVertices;
+        private float currentProgress = 0f;
+        private bool isInitialized = false;
+
+        private void Awake()
+        {
+            meshFilter = GetComponent<MeshFilter>();
+
+            // Generate a subdivided plane mesh
+            CreateSubdividedPlaneMesh();
+
+            // Cache original vertices
+            CacheOriginalVertices();
+
+            // Apply random seed for noise variation
+            if (noiseSeed == 0f)
+            {
+                noiseSeed = Random.Range(0f, 1000f);
+            }
+
+            isInitialized = true;
+
+            Debug.Log($"[DigSurfaceDeformer] Initialized with {originalVertices.Length} vertices. " +
+                      $"Hole center: ({holeCenter.x}, {holeCenter.y}), radius: {holeRadius}, maxDepth: {maxDepth}");
+        }
+
+        private void OnEnable()
+        {
+            DepthManager.OnDepthNormalizedChanged += HandleDepthChanged;
+            Debug.Log("[DigSurfaceDeformer] Subscribed to OnDepthNormalizedChanged");
+        }
+
+        private void OnDisable()
+        {
+            DepthManager.OnDepthNormalizedChanged -= HandleDepthChanged;
+            Debug.Log("[DigSurfaceDeformer] Unsubscribed from OnDepthNormalizedChanged");
+        }
+
+        private void Start()
+        {
+            // Initialize with current depth if DepthManager exists
+            if (DepthManager.Instance != null)
+            {
+                float normalized = Mathf.Clamp01(DepthManager.Instance.CurrentDepth / 20f);
+                SetProgress01(normalized);
+            }
+        }
+
+        /// <summary>
+        /// Creates a subdivided plane mesh for smooth deformation.
+        /// </summary>
+        private void CreateSubdividedPlaneMesh()
+        {
+            deformableMesh = new Mesh();
+            deformableMesh.name = "DeformableDigSurface";
+
+            int vertexCount = (meshSubdivisions + 1) * (meshSubdivisions + 1);
+            Vector3[] vertices = new Vector3[vertexCount];
+            Vector2[] uvs = new Vector2[vertexCount];
+            int[] triangles = new int[meshSubdivisions * meshSubdivisions * 6];
+
+            float halfSize = meshSize / 2f;
+            float step = meshSize / meshSubdivisions;
+
+            // Generate vertices
+            int vertIndex = 0;
+            for (int z = 0; z <= meshSubdivisions; z++)
+            {
+                for (int x = 0; x <= meshSubdivisions; x++)
+                {
+                    float xPos = -halfSize + x * step;
+                    float zPos = -halfSize + z * step;
+
+                    vertices[vertIndex] = new Vector3(xPos, 0f, zPos);
+                    uvs[vertIndex] = new Vector2((float)x / meshSubdivisions, (float)z / meshSubdivisions);
+                    vertIndex++;
+                }
+            }
+
+            // Generate triangles
+            int triIndex = 0;
+            for (int z = 0; z < meshSubdivisions; z++)
+            {
+                for (int x = 0; x < meshSubdivisions; x++)
+                {
+                    int bottomLeft = z * (meshSubdivisions + 1) + x;
+                    int bottomRight = bottomLeft + 1;
+                    int topLeft = bottomLeft + meshSubdivisions + 1;
+                    int topRight = topLeft + 1;
+
+                    // First triangle
+                    triangles[triIndex++] = bottomLeft;
+                    triangles[triIndex++] = topLeft;
+                    triangles[triIndex++] = topRight;
+
+                    // Second triangle
+                    triangles[triIndex++] = bottomLeft;
+                    triangles[triIndex++] = topRight;
+                    triangles[triIndex++] = bottomRight;
+                }
+            }
+
+            deformableMesh.vertices = vertices;
+            deformableMesh.uv = uvs;
+            deformableMesh.triangles = triangles;
+            deformableMesh.RecalculateNormals();
+            deformableMesh.RecalculateBounds();
+
+            meshFilter.mesh = deformableMesh;
+
+            Debug.Log($"[DigSurfaceDeformer] Created subdivided plane mesh: {meshSubdivisions}x{meshSubdivisions} = {vertexCount} vertices");
+        }
+
+        /// <summary>
+        /// Cache the original vertex positions for deformation calculations.
+        /// </summary>
+        private void CacheOriginalVertices()
+        {
+            if (deformableMesh == null) return;
+
+            originalVertices = deformableMesh.vertices;
+            workingVertices = new Vector3[originalVertices.Length];
+            System.Array.Copy(originalVertices, workingVertices, originalVertices.Length);
+        }
+
+        /// <summary>
+        /// Handle depth change events from DepthManager.
+        /// </summary>
+        private void HandleDepthChanged(float progress01)
+        {
+            if (logDepthChanges)
+            {
+                Debug.Log($"[DigSurfaceDeformer] Received depth change: progress={progress01:F3}");
+            }
+
+            SetProgress01(progress01);
+        }
+
+        /// <summary>
+        /// Set the deformation progress (0 = no hole, 1 = max depth hole).
+        /// </summary>
+        public void SetProgress01(float progress)
+        {
+            if (!isInitialized || originalVertices == null || workingVertices == null)
+            {
+                return;
+            }
+
+            currentProgress = Mathf.Clamp01(progress);
+            float currentDepthValue = currentProgress * maxDepth;
+
+            // Deform each vertex
+            for (int i = 0; i < originalVertices.Length; i++)
+            {
+                Vector3 originalPos = originalVertices[i];
+
+                // Calculate distance from hole center in local XZ space
+                float dx = originalPos.x - holeCenter.x;
+                float dz = originalPos.z - holeCenter.y;
+                float distance = Mathf.Sqrt(dx * dx + dz * dz);
+
+                // Calculate falloff
+                float innerRadius = holeRadius - edgeSoftness;
+                float outerRadius = holeRadius + edgeSoftness;
+
+                float yOffset = 0f;
+
+                if (distance <= innerRadius)
+                {
+                    // Fully inside the hole - maximum deformation
+                    yOffset = -currentDepthValue;
+                }
+                else if (distance < outerRadius)
+                {
+                    // In the soft edge zone - smooth falloff using smoothstep
+                    float t = SmoothStep(innerRadius, outerRadius, distance);
+                    yOffset = -currentDepthValue * (1f - t);
+                }
+                // else: outside the hole, no deformation (yOffset = 0)
+
+                // Add noise for organic look (only where there's deformation)
+                if (yOffset < 0f)
+                {
+                    float noiseX = (originalPos.x + noiseSeed) * noiseScale;
+                    float noiseZ = (originalPos.z + noiseSeed) * noiseScale;
+                    float noise = Mathf.PerlinNoise(noiseX, noiseZ) * 2f - 1f; // -1 to 1
+
+                    // Scale noise by how deep we are (more noise at bottom)
+                    float noiseInfluence = Mathf.Abs(yOffset / maxDepth);
+                    yOffset += noise * noiseAmplitude * noiseInfluence;
+                }
+
+                // Apply deformation
+                workingVertices[i] = new Vector3(originalPos.x, originalPos.y + yOffset, originalPos.z);
+            }
+
+            // Update mesh
+            deformableMesh.vertices = workingVertices;
+            deformableMesh.RecalculateNormals();
+            deformableMesh.RecalculateBounds();
+
+            // Update collider if present
+            UpdateCollider();
+        }
+
+        /// <summary>
+        /// Smooth step function for natural edge falloff.
+        /// </summary>
+        private float SmoothStep(float edge0, float edge1, float x)
+        {
+            float t = Mathf.Clamp01((x - edge0) / (edge1 - edge0));
+            return t * t * (3f - 2f * t);
+        }
+
+        /// <summary>
+        /// Update the mesh collider if present.
+        /// </summary>
+        private void UpdateCollider()
+        {
+            MeshCollider meshCollider = GetComponent<MeshCollider>();
+            if (meshCollider != null)
+            {
+                meshCollider.sharedMesh = null;
+                meshCollider.sharedMesh = deformableMesh;
+            }
+        }
+
+        /// <summary>
+        /// Reset the mesh to its original flat state.
+        /// </summary>
+        public void ResetMesh()
+        {
+            if (!isInitialized || originalVertices == null) return;
+
+            System.Array.Copy(originalVertices, workingVertices, originalVertices.Length);
+            deformableMesh.vertices = workingVertices;
+            deformableMesh.RecalculateNormals();
+            deformableMesh.RecalculateBounds();
+
+            currentProgress = 0f;
+
+            Debug.Log("[DigSurfaceDeformer] Mesh reset to original state");
+        }
+
+        /// <summary>
+        /// Get the current deformation progress.
+        /// </summary>
+        public float GetProgress()
+        {
+            return currentProgress;
+        }
+
+        /// <summary>
+        /// Get the current mesh size.
+        /// </summary>
+        public float GetMeshSize()
+        {
+            return meshSize;
+        }
+
+        /// <summary>
+        /// Apply deformation centered at a world position.
+        /// Converts the world point to local coordinates and updates the hole center.
+        /// </summary>
+        public void ApplyDeformationAt(Vector3 worldPoint)
+        {
+            if (!isInitialized) return;
+
+            // Convert world point to local coordinates
+            Vector3 localPoint = transform.InverseTransformPoint(worldPoint);
+
+            // Clamp to mesh bounds
+            float halfSize = meshSize / 2f;
+            float clampedX = Mathf.Clamp(localPoint.x, -halfSize + holeRadius, halfSize - holeRadius);
+            float clampedZ = Mathf.Clamp(localPoint.z, -halfSize + holeRadius, halfSize - holeRadius);
+
+            // Update hole center
+            holeCenter = new Vector2(clampedX, clampedZ);
+
+            if (logDepthChanges)
+            {
+                Debug.Log($"[DigSurfaceDeformer] Deformation center updated to local ({clampedX:F2}, {clampedZ:F2}) from world {worldPoint}");
+            }
+
+            // Reapply deformation with new center
+            SetProgress01(currentProgress);
+        }
+
+        /// <summary>
+        /// Get the current hole center in local coordinates.
+        /// </summary>
+        public Vector2 GetHoleCenter()
+        {
+            return holeCenter;
+        }
+
+        /// <summary>
+        /// Resize the mesh at runtime. Regenerates the mesh with new dimensions.
+        /// </summary>
+        public void ResizeMesh(float newSize, float newHoleRadius = -1f)
+        {
+            meshSize = newSize;
+
+            if (newHoleRadius > 0)
+            {
+                holeRadius = newHoleRadius;
+            }
+
+            // Regenerate the mesh
+            CreateSubdividedPlaneMesh();
+            CacheOriginalVertices();
+
+            // Reapply current deformation
+            if (currentProgress > 0)
+            {
+                SetProgress01(currentProgress);
+            }
+
+            Debug.Log($"[DigSurfaceDeformer] Mesh resized to {meshSize}x{meshSize}, hole radius={holeRadius}");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw hole radius
+            Gizmos.color = Color.yellow;
+            Vector3 center = transform.TransformPoint(new Vector3(holeCenter.x, 0, holeCenter.y));
+            DrawCircle(center, holeRadius, 32);
+
+            // Draw soft edge radius
+            Gizmos.color = new Color(1f, 0.5f, 0f, 0.5f);
+            DrawCircle(center, holeRadius + edgeSoftness, 32);
+
+            // Draw inner edge
+            Gizmos.color = new Color(1f, 0f, 0f, 0.5f);
+            DrawCircle(center, holeRadius - edgeSoftness, 32);
+
+            // Draw max depth
+            Gizmos.color = Color.cyan;
+            Gizmos.DrawLine(center, center + Vector3.down * maxDepth);
+        }
+
+        private void DrawCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

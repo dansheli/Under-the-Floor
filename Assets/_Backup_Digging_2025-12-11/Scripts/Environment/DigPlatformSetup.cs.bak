@@ -1,0 +1,371 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// Creates and manages the dig platform that moves down with the player.
+    /// This platform sits at the top of the shaft and descends as depth increases.
+    /// </summary>
+    public class DigPlatformSetup : MonoBehaviour
+    {
+        [Header("Platform Settings")]
+        [Tooltip("Radius of the circular dig platform (auto-detected if 0)")]
+        [SerializeField] private float platformRadius = 0f; // 0 = auto-detect from dig surface
+
+        [Tooltip("Thickness of the platform collider")]
+        [SerializeField] private float platformThickness = 0.5f;
+
+        [Tooltip("Number of segments for the circular mesh (higher = smoother)")]
+        [SerializeField] private int circleSegments = 32;
+
+        [Header("Position")]
+        [Tooltip("Use basement floor Y position instead of dig area Y")]
+        [SerializeField] private bool alignToBasementFloor = true;
+
+        [Tooltip("Y position offset from floor level (negative = below floor)")]
+        [SerializeField] private float platformYOffset = -0.05f; // Slightly below floor surface
+
+        [Header("Material")]
+        [SerializeField] private Color platformColor = new Color(0.45f, 0.32f, 0.18f, 1f); // Soil brown
+        [SerializeField] private float smoothness = 0.1f;
+
+        [Header("References")]
+        [SerializeField] private Transform digAreaCenter;
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        private GameObject _platform;
+        private MeshFilter _meshFilter;
+        private MeshRenderer _meshRenderer;
+        private MeshCollider _meshCollider;
+        private bool _initialized = false;
+
+        public GameObject Platform => _platform;
+        public Transform PlatformTransform => _platform?.transform;
+        public float PlatformRadius => platformRadius;
+
+        private void Start()
+        {
+            // Delay to ensure other systems initialize first
+            StartCoroutine(DelayedSetup());
+        }
+
+        private System.Collections.IEnumerator DelayedSetup()
+        {
+            yield return null; // Wait one frame
+            CreateDigPlatform();
+        }
+
+        [ContextMenu("Create Dig Platform")]
+        public void CreateDigPlatform()
+        {
+            if (_initialized)
+            {
+                if (showDebugLogs)
+                    Debug.Log("[DigPlatformSetup] Platform already exists.");
+                return;
+            }
+
+            // Find dig area center if not assigned
+            if (digAreaCenter == null)
+            {
+                GameObject digArea = GameObject.Find("DigArea");
+                if (digArea != null)
+                {
+                    digAreaCenter = digArea.transform;
+                }
+                else
+                {
+                    // Try to find DigSurface
+                    var digSurface = FindObjectOfType<Digging.DigSurface>();
+                    if (digSurface != null)
+                    {
+                        digAreaCenter = digSurface.transform;
+                    }
+                }
+            }
+
+            if (digAreaCenter == null)
+            {
+                Debug.LogError("[DigPlatformSetup] Could not find dig area center! Assign digAreaCenter or ensure DigArea exists.");
+                return;
+            }
+
+            // Get platform radius from DigSurfaceDeformer if available
+            AutoDetectRadius();
+
+            // Get the correct Y position
+            float platformY = GetPlatformYPosition();
+
+            // Create the platform
+            _platform = new GameObject("DigPlatform");
+            _platform.transform.position = new Vector3(
+                digAreaCenter.position.x,
+                platformY,
+                digAreaCenter.position.z
+            );
+
+            // Add mesh components
+            _meshFilter = _platform.AddComponent<MeshFilter>();
+            _meshRenderer = _platform.AddComponent<MeshRenderer>();
+
+            // Create circular mesh
+            Mesh circularMesh = CreateCircularMesh(platformRadius, platformThickness, circleSegments);
+            _meshFilter.mesh = circularMesh;
+
+            // Create material
+            Material mat = CreatePlatformMaterial();
+            _meshRenderer.material = mat;
+
+            // Add mesh collider - SOLID for player to stand on
+            _meshCollider = _platform.AddComponent<MeshCollider>();
+            _meshCollider.sharedMesh = circularMesh;
+            _meshCollider.convex = false; // Non-convex for accurate collision
+
+            // Set layer for CharacterController collision
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer == -1)
+            {
+                groundLayer = LayerMask.NameToLayer("Default");
+            }
+            _platform.layer = groundLayer;
+
+            _initialized = true;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DigPlatformSetup] Created circular dig platform:");
+                Debug.Log($"  - Position: {_platform.transform.position}");
+                Debug.Log($"  - Radius: {platformRadius}");
+                Debug.Log($"  - Layer: {LayerMask.LayerToName(_platform.layer)}");
+            }
+
+            // Register with DepthVerticalMover
+            RegisterWithVerticalMover();
+        }
+
+        private void AutoDetectRadius()
+        {
+            // Skip if radius is already set
+            if (platformRadius > 0.1f) return;
+
+            // Try to get radius from DigSurfaceDeformer
+            var deformer = FindObjectOfType<Digging.DigSurfaceDeformer>();
+            if (deformer != null)
+            {
+                float meshSize = deformer.GetMeshSize();
+                // Platform should match the dig area exactly (or slightly larger to avoid gaps)
+                platformRadius = (meshSize / 2f) + 0.1f;
+                if (showDebugLogs)
+                    Debug.Log($"[DigPlatformSetup] Auto-detected radius from DigSurfaceDeformer: {platformRadius}");
+            }
+            else
+            {
+                // Default radius if can't auto-detect
+                platformRadius = 3.0f;
+                if (showDebugLogs)
+                    Debug.Log($"[DigPlatformSetup] Using default radius: {platformRadius}");
+            }
+        }
+
+        /// <summary>
+        /// Get the Y position for the platform, aligned with basement floor if enabled.
+        /// </summary>
+        private float GetPlatformYPosition()
+        {
+            float baseY = digAreaCenter.position.y;
+
+            if (alignToBasementFloor)
+            {
+                // Try to find the basement floor position
+                GameObject basementFloor = GameObject.Find("BasementFloor");
+                if (basementFloor != null)
+                {
+                    baseY = basementFloor.transform.position.y;
+                    if (showDebugLogs)
+                        Debug.Log($"[DigPlatformSetup] Using BasementFloor Y position: {baseY}");
+                }
+                else
+                {
+                    // Try BasementFloorRoot (the ring floor pieces)
+                    GameObject floorRoot = GameObject.Find("BasementFloorRoot");
+                    if (floorRoot != null)
+                    {
+                        baseY = floorRoot.transform.position.y;
+                        if (showDebugLogs)
+                            Debug.Log($"[DigPlatformSetup] Using BasementFloorRoot Y position: {baseY}");
+                    }
+                }
+            }
+
+            return baseY + platformYOffset;
+        }
+
+        private Mesh CreateCircularMesh(float radius, float thickness, int segments)
+        {
+            Mesh mesh = new Mesh();
+            mesh.name = "DigPlatformMesh";
+
+            // Create a cylinder-like platform (flat disc with some thickness)
+            int vertexCount = (segments + 1) * 2 + 2; // Top ring + bottom ring + 2 centers
+            Vector3[] vertices = new Vector3[vertexCount];
+            Vector2[] uvs = new Vector2[vertexCount];
+
+            // Top center
+            vertices[0] = new Vector3(0, thickness / 2f, 0);
+            uvs[0] = new Vector2(0.5f, 0.5f);
+
+            // Bottom center
+            vertices[1] = new Vector3(0, -thickness / 2f, 0);
+            uvs[1] = new Vector2(0.5f, 0.5f);
+
+            // Top and bottom ring vertices
+            for (int i = 0; i <= segments; i++)
+            {
+                float angle = (float)i / segments * Mathf.PI * 2f;
+                float x = Mathf.Cos(angle) * radius;
+                float z = Mathf.Sin(angle) * radius;
+
+                // Top ring
+                vertices[2 + i] = new Vector3(x, thickness / 2f, z);
+                uvs[2 + i] = new Vector2(Mathf.Cos(angle) * 0.5f + 0.5f, Mathf.Sin(angle) * 0.5f + 0.5f);
+
+                // Bottom ring
+                vertices[2 + segments + 1 + i] = new Vector3(x, -thickness / 2f, z);
+                uvs[2 + segments + 1 + i] = new Vector2(Mathf.Cos(angle) * 0.5f + 0.5f, Mathf.Sin(angle) * 0.5f + 0.5f);
+            }
+
+            // Triangles: top face, bottom face, side faces
+            int triangleCount = segments * 3 * 4; // top + bottom + 2 side triangles per segment
+            int[] triangles = new int[triangleCount];
+            int triIndex = 0;
+
+            for (int i = 0; i < segments; i++)
+            {
+                int topCurrent = 2 + i;
+                int topNext = 2 + (i + 1) % (segments + 1);
+                if (topNext == 2) topNext = 2 + segments; // Wrap to last vertex for proper closing
+
+                int bottomCurrent = 2 + segments + 1 + i;
+                int bottomNext = 2 + segments + 1 + (i + 1) % (segments + 1);
+                if (bottomNext == 2 + segments + 1) bottomNext = 2 + segments + 1 + segments;
+
+                // Fix: Use proper indexing
+                topNext = 2 + i + 1;
+                bottomNext = 2 + segments + 1 + i + 1;
+
+                // Top face (facing up)
+                triangles[triIndex++] = 0;
+                triangles[triIndex++] = topCurrent;
+                triangles[triIndex++] = topNext;
+
+                // Bottom face (facing down)
+                triangles[triIndex++] = 1;
+                triangles[triIndex++] = bottomNext;
+                triangles[triIndex++] = bottomCurrent;
+
+                // Side faces
+                triangles[triIndex++] = topCurrent;
+                triangles[triIndex++] = bottomCurrent;
+                triangles[triIndex++] = topNext;
+
+                triangles[triIndex++] = topNext;
+                triangles[triIndex++] = bottomCurrent;
+                triangles[triIndex++] = bottomNext;
+            }
+
+            mesh.vertices = vertices;
+            mesh.uv = uvs;
+            mesh.triangles = triangles;
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            return mesh;
+        }
+
+        private Material CreatePlatformMaterial()
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+            {
+                shader = Shader.Find("Standard");
+            }
+
+            Material mat = new Material(shader);
+            mat.color = platformColor;
+            mat.SetColor("_BaseColor", platformColor);
+            mat.SetFloat("_Smoothness", smoothness);
+            return mat;
+        }
+
+        private void RegisterWithVerticalMover()
+        {
+            // Find DepthVerticalMover and register our platform
+            var mover = FindObjectOfType<Digging.DepthVerticalMover>();
+            if (mover != null)
+            {
+                // Use reflection to set the digPlatformTransform field
+                var field = typeof(Digging.DepthVerticalMover).GetField("digPlatformTransform",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (field != null)
+                {
+                    field.SetValue(mover, _platform.transform);
+                    if (showDebugLogs)
+                        Debug.Log("[DigPlatformSetup] Registered platform with DepthVerticalMover");
+                }
+                else
+                {
+                    Debug.LogWarning("[DigPlatformSetup] Could not find digPlatformTransform field on DepthVerticalMover. Please update the script.");
+                }
+            }
+            else
+            {
+                Debug.LogWarning("[DigPlatformSetup] DepthVerticalMover not found in scene!");
+            }
+        }
+
+        [ContextMenu("Destroy Platform")]
+        public void DestroyPlatform()
+        {
+            if (_platform != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_platform);
+                else
+                    DestroyImmediate(_platform);
+                _platform = null;
+            }
+            _initialized = false;
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = digAreaCenter != null ? digAreaCenter.position : transform.position;
+            center.y += platformYOffset;
+
+            // Draw platform outline
+            Gizmos.color = Color.green;
+            DrawGizmoCircle(center, platformRadius, 32);
+
+            // Draw platform top
+            Gizmos.color = new Color(0.5f, 0.35f, 0.2f, 0.5f);
+            Gizmos.DrawWireSphere(center, 0.3f);
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

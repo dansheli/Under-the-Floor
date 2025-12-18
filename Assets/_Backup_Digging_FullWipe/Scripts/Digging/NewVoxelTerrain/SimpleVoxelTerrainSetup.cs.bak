@@ -1,0 +1,511 @@
+using UnityEngine;
+using UnderTheFloor.Digging.VoxelTerrain;
+using UnderTheFloor.Environment;
+
+namespace UnderTheFloor.Digging.NewVoxelTerrain
+{
+    /// <summary>
+    /// Setup script for the new simple voxel terrain system.
+    /// Attach this to the DigArea GameObject in BasementScene.
+    ///
+    /// This script:
+    /// 1. DISABLES all old digging/shaft systems
+    /// 2. Creates a new SimpleVoxelTerrain under the dig area
+    /// 3. Configures DiggingSystem to use it
+    /// </summary>
+    public class SimpleVoxelTerrainSetup : MonoBehaviour
+    {
+        [Header("Terrain Configuration")]
+        [Tooltip("Number of voxels in X direction")]
+        public int gridSizeX = 32;
+
+        [Tooltip("Number of voxels in Y direction (depth)")]
+        public int gridSizeY = 64;
+
+        [Tooltip("Number of voxels in Z direction")]
+        public int gridSizeZ = 32;
+
+        [Tooltip("World-space size of each voxel (smaller = more detail, more triangles)")]
+        public float voxelSize = 0.25f;
+
+        [Header("Shape")]
+        [Tooltip("Radius of the dig area at the surface")]
+        public float terrainRadius = 4.5f;
+
+        [Tooltip("Y offset from detected floor (usually 0)")]
+        public float topOffsetY = 0f;
+
+        [Header("Material")]
+        [Tooltip("Material for the terrain (auto-detected if null)")]
+        public Material terrainMaterial;
+
+        [Header("Debug")]
+        public bool showDebugLogs = true;
+
+        // Created terrain reference
+        private SimpleVoxelTerrain voxelTerrain;
+        private float detectedTopSurfaceY;
+
+        private void Awake()
+        {
+            // IMMEDIATELY disable all legacy systems in Awake (before their Start runs)
+            DisableAllLegacySystems();
+        }
+
+        private void Start()
+        {
+            // Use coroutine to create terrain after disabling legacy systems
+            StartCoroutine(DelayedSetup());
+        }
+
+        private System.Collections.IEnumerator DelayedSetup()
+        {
+            // Wait a few frames for other systems to initialize
+            yield return null;
+            yield return null;
+
+            SetupNewVoxelTerrain();
+        }
+
+        /// <summary>
+        /// Main setup method - creates new terrain.
+        /// Legacy systems are disabled in Awake().
+        /// </summary>
+        [ContextMenu("Setup New Voxel Terrain")]
+        public void SetupNewVoxelTerrain()
+        {
+            Log("========== SIMPLE VOXEL TERRAIN SETUP ==========");
+
+            // Step 1: Disable ALL old systems (also done in Awake, but run again for safety)
+            DisableAllLegacySystems();
+
+            // Step 2: Detect floor height
+            DetectTopSurfaceY();
+
+            // Step 3: Find or create material
+            FindMaterial();
+
+            // Step 4: Create the new terrain
+            CreateSimpleVoxelTerrain();
+
+            // Step 5: Configure DiggingSystem
+            ConfigureDiggingSystem();
+
+            Log("========== SETUP COMPLETE ==========");
+            LogFinalState();
+        }
+
+        /// <summary>
+        /// Disable ALL old digging/shaft systems.
+        /// </summary>
+        private void DisableAllLegacySystems()
+        {
+            Log("--- DISABLING ALL LEGACY SYSTEMS ---");
+            int disabledCount = 0;
+
+            // Disable old VoxelTerrainSetup (from previous attempts)
+            foreach (var setup in FindObjectsOfType<VoxelTerrainSetup>(true))
+            {
+                setup.enabled = false;
+                disabledCount++;
+                Log($"Disabled: VoxelTerrainSetup on {setup.gameObject.name}");
+            }
+
+            // Disable UnifiedSoilSetup
+            foreach (var setup in FindObjectsOfType<UnifiedSoilSetup>(true))
+            {
+                setup.enabled = false;
+                disabledCount++;
+                Log($"Disabled: UnifiedSoilSetup on {setup.gameObject.name}");
+            }
+
+            // Disable LocalDiggingSystemSetup
+            foreach (var setup in FindObjectsOfType<LocalDiggingSystemSetup>(true))
+            {
+                setup.enabled = false;
+                disabledCount++;
+                Log($"Disabled: LocalDiggingSystemSetup on {setup.gameObject.name}");
+            }
+
+            // Disable LocalDiggingSetup
+            foreach (var setup in FindObjectsOfType<LocalDiggingSetup>(true))
+            {
+                setup.enabled = false;
+                disabledCount++;
+                Log($"Disabled: LocalDiggingSetup on {setup.gameObject.name}");
+            }
+
+            // Disable DeformableDigTerrain (and its colliders)
+            foreach (var terrain in FindObjectsOfType<DeformableDigTerrain>(true))
+            {
+                terrain.enabled = false;
+                // Disable colliders on this object
+                foreach (var col in terrain.GetComponentsInChildren<Collider>(true))
+                {
+                    col.enabled = false;
+                }
+                // Disable renderer
+                var mr = terrain.GetComponent<MeshRenderer>();
+                if (mr != null) mr.enabled = false;
+                disabledCount++;
+                Log($"Disabled: DeformableDigTerrain on {terrain.gameObject.name}");
+            }
+
+            // Disable UnifiedSoilTerrain
+            foreach (var soil in FindObjectsOfType<UnifiedSoilTerrain>(true))
+            {
+                soil.enabled = false;
+                foreach (var col in soil.GetComponentsInChildren<Collider>(true))
+                {
+                    col.enabled = false;
+                }
+                disabledCount++;
+                Log($"Disabled: UnifiedSoilTerrain on {soil.gameObject.name}");
+            }
+
+            // Disable DigSurfaceDeformer
+            foreach (var deformer in FindObjectsOfType<DigSurfaceDeformer>(true))
+            {
+                deformer.enabled = false;
+                foreach (var col in deformer.GetComponentsInChildren<Collider>(true))
+                {
+                    col.enabled = false;
+                }
+                disabledCount++;
+                Log($"Disabled: DigSurfaceDeformer on {deformer.gameObject.name}");
+            }
+
+            // Disable HeightmapDigSurface
+            foreach (var heightmap in FindObjectsOfType<HeightmapDigSurface>(true))
+            {
+                heightmap.enabled = false;
+                foreach (var col in heightmap.GetComponentsInChildren<Collider>(true))
+                {
+                    col.enabled = false;
+                }
+                disabledCount++;
+                Log($"Disabled: HeightmapDigSurface on {heightmap.gameObject.name}");
+            }
+
+            // Disable DigSurface
+            foreach (var surface in FindObjectsOfType<DigSurface>(true))
+            {
+                surface.enabled = false;
+                foreach (var col in surface.GetComponentsInChildren<Collider>(true))
+                {
+                    col.enabled = false;
+                }
+                disabledCount++;
+                Log($"Disabled: DigSurface on {surface.gameObject.name}");
+            }
+
+            // Disable DepthVerticalMover (fake shaft movement)
+            foreach (var mover in FindObjectsOfType<DepthVerticalMover>(true))
+            {
+                mover.enabled = false;
+                disabledCount++;
+                Log($"Disabled: DepthVerticalMover on {mover.gameObject.name}");
+            }
+
+            // Disable DigShaftGenerator (automatic shaft wall creation)
+            foreach (var generator in FindObjectsOfType<Environment.DigShaftGenerator>(true))
+            {
+                generator.enabled = false;
+                disabledCount++;
+                Log($"Disabled: DigShaftGenerator on {generator.gameObject.name}");
+            }
+
+            // Disable DigShaftColliderSetup
+            foreach (var setup in FindObjectsOfType<Environment.DigShaftColliderSetup>(true))
+            {
+                setup.enabled = false;
+                disabledCount++;
+                Log($"Disabled: DigShaftColliderSetup on {setup.gameObject.name}");
+            }
+
+            // Disable old VoxelDigTerrain from previous system
+            foreach (var voxel in FindObjectsOfType<VoxelDigTerrain>(true))
+            {
+                // Destroy old voxel terrains completely
+                Log($"Destroying old VoxelDigTerrain: {voxel.gameObject.name}");
+                Destroy(voxel.gameObject);
+                disabledCount++;
+            }
+
+            // Disable specific GameObjects that might exist
+            string[] objectsToDisable = {
+                "DigShaftRoot",
+                "ShaftWalls",
+                "BasementShaft",
+                "BasementHole",
+                "UnifiedSoilTerrain",
+                "WallDeformableTerrain",
+                "DigPlatform",
+                "VoxelDigTerrain"
+            };
+
+            foreach (string objName in objectsToDisable)
+            {
+                GameObject obj = GameObject.Find(objName);
+                if (obj != null)
+                {
+                    obj.SetActive(false);
+                    disabledCount++;
+                    Log($"Deactivated GameObject: {objName}");
+                }
+            }
+
+            // Disable any remaining IDiggable colliders that are NOT our new system
+            foreach (var col in FindObjectsOfType<Collider>(true))
+            {
+                var diggable = col.GetComponent<IDiggable>();
+                var newTerrain = col.GetComponent<SimpleVoxelTerrain>();
+
+                if (diggable != null && newTerrain == null && col.enabled)
+                {
+                    col.enabled = false;
+                    disabledCount++;
+                    Log($"Disabled legacy IDiggable collider on: {col.gameObject.name}");
+                }
+            }
+
+            Log($"--- Disabled {disabledCount} legacy components/objects ---");
+        }
+
+        /// <summary>
+        /// Detect the Y position of the basement floor.
+        /// </summary>
+        private void DetectTopSurfaceY()
+        {
+            detectedTopSurfaceY = transform.position.y;
+
+            // Try to find BasementFloor
+            GameObject basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor != null)
+            {
+                detectedTopSurfaceY = basementFloor.transform.position.y;
+                Log($"Using BasementFloor Y: {detectedTopSurfaceY}");
+            }
+            else
+            {
+                // Try DigArea position
+                detectedTopSurfaceY = transform.position.y;
+                Log($"Using DigArea Y: {detectedTopSurfaceY}");
+            }
+
+            // Apply offset
+            detectedTopSurfaceY += topOffsetY;
+            Log($"Final topSurfaceY: {detectedTopSurfaceY} (offset: {topOffsetY})");
+        }
+
+        /// <summary>
+        /// Find an appropriate material for the terrain.
+        /// </summary>
+        private void FindMaterial()
+        {
+            if (terrainMaterial != null)
+            {
+                Log($"Using assigned material: {terrainMaterial.name}");
+                return;
+            }
+
+            // Try to find existing soil material
+            string[] materialPaths = { "Materials/Diggable_Dirt", "Diggable_Dirt" };
+            foreach (string path in materialPaths)
+            {
+                terrainMaterial = Resources.Load<Material>(path);
+                if (terrainMaterial != null)
+                {
+                    Log($"Found material from Resources: {path}");
+                    return;
+                }
+            }
+
+            // Try to get from DigPlatformSetup
+            var digPlatform = FindObjectOfType<DigPlatformSetup>();
+            if (digPlatform != null && digPlatform.Platform != null)
+            {
+                var mr = digPlatform.Platform.GetComponent<MeshRenderer>();
+                if (mr != null && mr.sharedMaterial != null)
+                {
+                    terrainMaterial = mr.sharedMaterial;
+                    Log($"Using material from DigPlatform: {terrainMaterial.name}");
+                    return;
+                }
+            }
+
+            Log("No existing material found - will create default");
+        }
+
+        /// <summary>
+        /// Create the SimpleVoxelTerrain under DigArea.
+        /// </summary>
+        private void CreateSimpleVoxelTerrain()
+        {
+            Log("--- CREATING SIMPLE VOXEL TERRAIN ---");
+
+            // Create terrain GameObject
+            GameObject terrainGO = new GameObject("SimpleVoxelTerrain");
+            terrainGO.transform.SetParent(transform);
+            terrainGO.transform.localPosition = Vector3.zero;
+            terrainGO.transform.position = new Vector3(
+                transform.position.x,
+                detectedTopSurfaceY,
+                transform.position.z
+            );
+
+            // Add required components
+            terrainGO.AddComponent<MeshFilter>();
+            terrainGO.AddComponent<MeshRenderer>();
+            terrainGO.AddComponent<MeshCollider>();
+
+            // Add SimpleVoxelTerrain
+            voxelTerrain = terrainGO.AddComponent<SimpleVoxelTerrain>();
+
+            // Configure
+            voxelTerrain.gridSizeX = gridSizeX;
+            voxelTerrain.gridSizeY = gridSizeY;
+            voxelTerrain.gridSizeZ = gridSizeZ;
+            voxelTerrain.voxelSize = voxelSize;
+            voxelTerrain.terrainMaterial = terrainMaterial;
+
+            // Set layer to Default for raycast
+            terrainGO.layer = 0;
+
+            // Initialize
+            voxelTerrain.Initialize(detectedTopSurfaceY, terrainRadius);
+
+            Log($"Created SimpleVoxelTerrain at {terrainGO.transform.position}");
+            Log($"  Grid: {gridSizeX}x{gridSizeY}x{gridSizeZ}");
+            Log($"  VoxelSize: {voxelSize}");
+            Log($"  Radius: {terrainRadius}");
+            Log($"  TopSurfaceY: {detectedTopSurfaceY}");
+        }
+
+        /// <summary>
+        /// Configure DiggingSystem to use the new terrain.
+        /// </summary>
+        private void ConfigureDiggingSystem()
+        {
+            Log("--- CONFIGURING DIGGING SYSTEM ---");
+
+            DiggingSystem diggingSystem = FindObjectOfType<DiggingSystem>();
+            if (diggingSystem == null)
+            {
+                Debug.LogError("[SimpleVoxelTerrainSetup] DiggingSystem not found!");
+                return;
+            }
+
+            // Set layer mask to Default (layer 0) where our terrain is
+            int layerMask = 1 << 0; // Default layer
+            diggingSystem.SetDiggableLayerMask(layerMask);
+
+            Log($"DiggingSystem configured with layer mask: {layerMask}");
+        }
+
+        /// <summary>
+        /// Log final state for verification.
+        /// </summary>
+        private void LogFinalState()
+        {
+            Log("========== FINAL STATE ==========");
+
+            // Check voxel terrain
+            if (voxelTerrain != null && voxelTerrain.IsInitialized)
+            {
+                var collider = voxelTerrain.GetComponent<MeshCollider>();
+                if (collider != null && collider.sharedMesh != null)
+                {
+                    Bounds b = collider.bounds;
+                    Log($"SimpleVoxelTerrain: CREATED");
+                    Log($"  Position: {voxelTerrain.transform.position}");
+                    Log($"  Collider bounds: center={b.center}, size={b.size}");
+                    Log($"  Mesh TOP Y: {b.center.y + b.extents.y:F2}");
+                    Log($"  Mesh BOTTOM Y: {b.center.y - b.extents.y:F2}");
+                    Log($"  Collider enabled: {collider.enabled}");
+                    Log($"  Is trigger: {collider.isTrigger}");
+                }
+            }
+            else
+            {
+                Debug.LogError("[SimpleVoxelTerrainSetup] Voxel terrain NOT created or NOT initialized!");
+            }
+
+            // Check for any remaining legacy colliders
+            int legacyCount = 0;
+            foreach (var col in FindObjectsOfType<Collider>(true))
+            {
+                if (!col.enabled) continue;
+
+                var deformable = col.GetComponent<DeformableDigTerrain>();
+                var digSurface = col.GetComponent<DigSurface>();
+                var heightmap = col.GetComponent<HeightmapDigSurface>();
+
+                if (deformable != null || digSurface != null || heightmap != null)
+                {
+                    legacyCount++;
+                    Debug.LogWarning($"[SimpleVoxelTerrainSetup] Legacy collider still enabled: {col.gameObject.name}");
+                }
+            }
+
+            if (legacyCount == 0)
+            {
+                Log("No legacy dig colliders remain enabled");
+            }
+
+            Log("==================================");
+        }
+
+        private void Log(string message)
+        {
+            if (showDebugLogs)
+            {
+                Debug.Log($"[SimpleVoxelTerrainSetup] {message}");
+            }
+        }
+
+        /// <summary>
+        /// Get the created terrain (for external access).
+        /// </summary>
+        public SimpleVoxelTerrain GetTerrain()
+        {
+            return voxelTerrain;
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Preview terrain bounds
+            float width = gridSizeX * voxelSize;
+            float height = gridSizeY * voxelSize;
+            float depth = gridSizeZ * voxelSize;
+
+            Vector3 surfaceCenter = new Vector3(transform.position.x, transform.position.y + topOffsetY, transform.position.z);
+            Vector3 gridCenter = surfaceCenter - new Vector3(0, height / 2f, 0);
+
+            // Draw grid bounds
+            Gizmos.color = new Color(0.5f, 0.3f, 0.1f, 0.5f);
+            Gizmos.DrawWireCube(gridCenter, new Vector3(width, height, depth));
+
+            // Draw surface circle
+            Gizmos.color = Color.green;
+            DrawWireCircle(surfaceCenter, terrainRadius, 24);
+
+            // Draw surface plane
+            Gizmos.color = new Color(0, 1, 0, 0.2f);
+            Gizmos.DrawCube(surfaceCenter, new Vector3(width, 0.05f, depth));
+        }
+
+        private void DrawWireCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            for (int i = 0; i < segments; i++)
+            {
+                float a1 = i * angleStep * Mathf.Deg2Rad;
+                float a2 = (i + 1) * angleStep * Mathf.Deg2Rad;
+                Vector3 p1 = center + new Vector3(Mathf.Cos(a1) * radius, 0, Mathf.Sin(a1) * radius);
+                Vector3 p2 = center + new Vector3(Mathf.Cos(a2) * radius, 0, Mathf.Sin(a2) * radius);
+                Gizmos.DrawLine(p1, p2);
+            }
+        }
+    }
+}

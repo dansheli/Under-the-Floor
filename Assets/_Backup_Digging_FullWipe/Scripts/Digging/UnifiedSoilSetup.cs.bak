@@ -1,0 +1,496 @@
+using UnityEngine;
+using UnderTheFloor.Digging.NewVoxelTerrain;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Sets up the unified soil terrain system for the dig area.
+    /// Add this to the DigArea or an empty GameObject.
+    /// This script disables the old elevator-style deformers and creates a unified 3D soil.
+    /// </summary>
+    public class UnifiedSoilSetup : MonoBehaviour
+    {
+        [Header("Soil Configuration")]
+        [SerializeField] private float soilRadius = 5f;
+        [SerializeField] private float soilDepth = 50f;
+        [SerializeField] private int radialSegments = 24;
+        [SerializeField] private int verticalSegments = 64;
+
+        [Header("Dig Settings")]
+        [SerializeField] private float digRadius = 1.0f;
+        [SerializeField] private float digDepthPerHit = 0.3f;
+        [SerializeField] private float maxDeformation = 3f;
+
+        [Header("Auto-Detection")]
+        [SerializeField] private bool autoDetectFromScene = true;
+
+        [Header("Old System Handling")]
+        [SerializeField] private bool disableOldDeformers = true;
+        [SerializeField] private bool disableShaftWalls = true;
+        [SerializeField] private bool disableDigSurfaceVisual = true;
+
+        [Header("Basement Floor Handling")]
+        [SerializeField] private bool disableBasementFloorUnderDigArea = true;
+        [SerializeField] private string basementFloorName = "BasementFloor";
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        private GameObject _unifiedSoilObject;
+        private float _detectedFloorY = 0f;
+
+        private void Awake()
+        {
+            // Check if new SimpleVoxelTerrain system is present - if so, disable this legacy system
+            var newSystem = FindObjectOfType<NewVoxelTerrain.SimpleVoxelTerrainSetup>();
+            if (newSystem != null)
+            {
+                Debug.Log($"[UnifiedSoilSetup] SimpleVoxelTerrainSetup found - disabling this legacy system");
+                enabled = false;
+                return;
+            }
+
+            Debug.Log($"[UnifiedSoilSetup] ========== AWAKE ==========");
+            Debug.Log($"[UnifiedSoilSetup] GameObject: {gameObject.name}");
+            Debug.Log($"[UnifiedSoilSetup] Position: {transform.position}");
+            Debug.Log($"[UnifiedSoilSetup] Settings: autoDetect={autoDetectFromScene}, disableOld={disableOldDeformers}");
+        }
+
+        private void Start()
+        {
+            // Double-check for new system
+            var newSystem = FindObjectOfType<NewVoxelTerrain.SimpleVoxelTerrainSetup>();
+            if (newSystem != null)
+            {
+                Debug.Log($"[UnifiedSoilSetup] SimpleVoxelTerrainSetup found - skipping legacy setup");
+                enabled = false;
+                return;
+            }
+
+            Debug.Log($"[UnifiedSoilSetup] ========== START ==========");
+            SetupUnifiedSoil();
+        }
+
+        [ContextMenu("Setup Unified Soil")]
+        public void SetupUnifiedSoil()
+        {
+            if (showDebugLogs)
+            {
+                Debug.Log("[UnifiedSoilSetup] === Starting Unified Soil Setup ===");
+            }
+
+            // Auto-detect parameters from existing dig area
+            if (autoDetectFromScene)
+            {
+                AutoDetectParameters();
+            }
+
+            // Disable old systems
+            if (disableOldDeformers)
+            {
+                DisableOldDeformationSystems();
+            }
+
+            // Disable shaft wall terrains (they're replaced by unified soil)
+            if (disableShaftWalls)
+            {
+                DisableShaftWallTerrains();
+            }
+
+            // Create unified soil
+            CreateUnifiedSoil();
+
+            if (showDebugLogs)
+            {
+                Debug.Log("[UnifiedSoilSetup] === Setup Complete ===");
+            }
+        }
+
+        private void AutoDetectParameters()
+        {
+            Debug.Log($"[UnifiedSoilSetup] --- AutoDetectParameters ---");
+
+            // Try to find DigSurfaceVisual for size reference
+            var digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+            if (digSurfaceVisual != null)
+            {
+                Debug.Log($"[UnifiedSoilSetup] Found DigSurfaceVisual at {digSurfaceVisual.transform.position}");
+
+                var deformer = digSurfaceVisual.GetComponent<DigSurfaceDeformer>();
+                if (deformer != null)
+                {
+                    float meshSize = deformer.GetMeshSize();
+                    soilRadius = meshSize / 2f;
+                    Debug.Log($"[UnifiedSoilSetup] Got meshSize={meshSize} from DigSurfaceDeformer, soilRadius={soilRadius}");
+                }
+                else
+                {
+                    Debug.Log($"[UnifiedSoilSetup] DigSurfaceVisual has no DigSurfaceDeformer component");
+                }
+
+                // Store floor Y position - this is the TOP of the soil
+                _detectedFloorY = digSurfaceVisual.transform.position.y;
+                Debug.Log($"[UnifiedSoilSetup] Floor Y level detected: {_detectedFloorY}");
+            }
+            else
+            {
+                Debug.LogWarning($"[UnifiedSoilSetup] DigSurfaceVisual NOT FOUND in scene!");
+            }
+
+            // Try to find DigShaftGenerator for depth
+            var shaftGenerator = FindObjectOfType<Environment.DigShaftGenerator>();
+            if (shaftGenerator != null)
+            {
+                soilDepth = shaftGenerator.ShaftDepth;
+                soilRadius = Mathf.Max(soilRadius, shaftGenerator.ShaftRadius - 0.1f); // Slightly smaller than shaft
+                Debug.Log($"[UnifiedSoilSetup] From DigShaftGenerator: radius={soilRadius}, depth={soilDepth}");
+            }
+            else
+            {
+                Debug.Log($"[UnifiedSoilSetup] No DigShaftGenerator found, using defaults");
+            }
+
+            // Try to find DeformableDigTerrain for dig settings
+            var oldTerrain = FindObjectOfType<DeformableDigTerrain>();
+            if (oldTerrain != null)
+            {
+                digRadius = oldTerrain.DigRadius;
+                Debug.Log($"[UnifiedSoilSetup] From DeformableDigTerrain: digRadius={digRadius}");
+            }
+
+            Debug.Log($"[UnifiedSoilSetup] Final detected params: radius={soilRadius}, depth={soilDepth}, digRadius={digRadius}");
+        }
+
+        private void DisableOldDeformationSystems()
+        {
+            Debug.Log($"[UnifiedSoilSetup] --- DisableOldDeformationSystems ---");
+
+            // Disable DigSurfaceDeformer (the elevator-style deformer)
+            var deformers = FindObjectsOfType<DigSurfaceDeformer>();
+            Debug.Log($"[UnifiedSoilSetup] Found {deformers.Length} DigSurfaceDeformer(s)");
+            foreach (var deformer in deformers)
+            {
+                deformer.enabled = false;
+                // Also disable renderer and collider on the same object
+                var renderer = deformer.GetComponent<MeshRenderer>();
+                if (renderer != null) renderer.enabled = false;
+                var collider = deformer.GetComponent<MeshCollider>();
+                if (collider != null) collider.enabled = false;
+                Debug.Log($"[UnifiedSoilSetup] DISABLED DigSurfaceDeformer on {deformer.gameObject.name}");
+            }
+
+            // Disable DeformableDigTerrain (the floor-only terrain)
+            var terrains = FindObjectsOfType<DeformableDigTerrain>();
+            Debug.Log($"[UnifiedSoilSetup] Found {terrains.Length} DeformableDigTerrain(s)");
+            foreach (var terrain in terrains)
+            {
+                terrain.enabled = false;
+                var renderer = terrain.GetComponent<MeshRenderer>();
+                if (renderer != null) renderer.enabled = false;
+                var collider = terrain.GetComponent<MeshCollider>();
+                if (collider != null) collider.enabled = false;
+                Debug.Log($"[UnifiedSoilSetup] DISABLED DeformableDigTerrain on {terrain.gameObject.name}");
+            }
+
+            // Disable DigSurfaceVisual (the old visual representation)
+            if (disableDigSurfaceVisual)
+            {
+                var digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+                if (digSurfaceVisual != null)
+                {
+                    var renderer = digSurfaceVisual.GetComponent<MeshRenderer>();
+                    if (renderer != null) renderer.enabled = false;
+                    var collider = digSurfaceVisual.GetComponent<MeshCollider>();
+                    if (collider != null) collider.enabled = false;
+                    var boxCollider = digSurfaceVisual.GetComponent<BoxCollider>();
+                    if (boxCollider != null) boxCollider.enabled = false;
+                    Debug.Log($"[UnifiedSoilSetup] DISABLED DigSurfaceVisual renderer/collider");
+                }
+            }
+
+            // Disable DigSurface collider if present
+            var digSurfaces = FindObjectsOfType<DigSurface>();
+            Debug.Log($"[UnifiedSoilSetup] Found {digSurfaces.Length} DigSurface(s)");
+            foreach (var surface in digSurfaces)
+            {
+                var collider = surface.GetComponent<BoxCollider>();
+                if (collider != null) collider.enabled = false;
+                var meshCollider = surface.GetComponent<MeshCollider>();
+                if (meshCollider != null) meshCollider.enabled = false;
+                Debug.Log($"[UnifiedSoilSetup] DISABLED collider on DigSurface: {surface.gameObject.name}");
+            }
+
+            // Handle BasementFloor - disable its collider under the dig area
+            if (disableBasementFloorUnderDigArea)
+            {
+                DisableBasementFloorCollider();
+            }
+        }
+
+        private void DisableBasementFloorCollider()
+        {
+            Debug.Log($"[UnifiedSoilSetup] --- DisableBasementFloorCollider ---");
+
+            var basementFloor = GameObject.Find(basementFloorName);
+            if (basementFloor != null)
+            {
+                // Option 1: Disable the entire collider
+                var boxCollider = basementFloor.GetComponent<BoxCollider>();
+                if (boxCollider != null)
+                {
+                    // Instead of disabling entirely, we'll set it to a layer that's ignored by digging
+                    // OR disable it and rely on UnifiedSoilTerrain for collision
+                    boxCollider.enabled = false;
+                    Debug.Log($"[UnifiedSoilSetup] DISABLED BoxCollider on {basementFloorName}");
+                    Debug.LogWarning($"[UnifiedSoilSetup] WARNING: BasementFloor collider disabled - player will fall through if not on UnifiedSoilTerrain!");
+                }
+
+                var meshCollider = basementFloor.GetComponent<MeshCollider>();
+                if (meshCollider != null)
+                {
+                    meshCollider.enabled = false;
+                    Debug.Log($"[UnifiedSoilSetup] DISABLED MeshCollider on {basementFloorName}");
+                }
+            }
+            else
+            {
+                Debug.Log($"[UnifiedSoilSetup] {basementFloorName} not found (may be named differently)");
+            }
+        }
+
+        private void DisableShaftWallTerrains()
+        {
+            // Disable WallDeformableTerrain components (replaced by unified soil walls)
+            var wallTerrains = FindObjectsOfType<WallDeformableTerrain>();
+            foreach (var wall in wallTerrains)
+            {
+                wall.enabled = false;
+                var renderer = wall.GetComponent<MeshRenderer>();
+                if (renderer != null)
+                {
+                    renderer.enabled = false;
+                }
+                var collider = wall.GetComponent<MeshCollider>();
+                if (collider != null)
+                {
+                    collider.enabled = false;
+                }
+                if (showDebugLogs)
+                {
+                    Debug.Log($"[UnifiedSoilSetup] Disabled WallDeformableTerrain on {wall.gameObject.name}");
+                }
+            }
+
+            // Also disable the DigShaftGenerator's walls if present
+            var shaftRoot = GameObject.Find("DigShaftRoot");
+            if (shaftRoot != null)
+            {
+                // Keep the floor at the bottom but disable wall visuals
+                foreach (Transform child in shaftRoot.transform)
+                {
+                    if (child.name.StartsWith("ShaftWall_"))
+                    {
+                        child.gameObject.SetActive(false);
+                        if (showDebugLogs)
+                        {
+                            Debug.Log($"[UnifiedSoilSetup] Deactivated {child.name}");
+                        }
+                    }
+                }
+            }
+        }
+
+        private void CreateUnifiedSoil()
+        {
+            Debug.Log($"[UnifiedSoilSetup] --- CreateUnifiedSoil ---");
+
+            // Check if unified soil already exists
+            if (UnifiedSoilTerrain.Instance != null)
+            {
+                Debug.LogWarning("[UnifiedSoilSetup] UnifiedSoilTerrain.Instance already exists! Skipping creation.");
+                return;
+            }
+
+            // Find the position for the soil - should match DigSurfaceVisual Y position
+            Vector3 soilPosition = transform.position;
+            var digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+            if (digSurfaceVisual != null)
+            {
+                // Position the soil at the same location as DigSurfaceVisual
+                soilPosition = digSurfaceVisual.transform.position;
+                Debug.Log($"[UnifiedSoilSetup] Using DigSurfaceVisual position: {soilPosition}");
+            }
+            else if (_detectedFloorY != 0f)
+            {
+                soilPosition.y = _detectedFloorY;
+                Debug.Log($"[UnifiedSoilSetup] Using detected floor Y: {soilPosition}");
+            }
+
+            // Create unified soil object
+            _unifiedSoilObject = new GameObject("UnifiedSoilTerrain");
+            _unifiedSoilObject.transform.position = soilPosition;
+            _unifiedSoilObject.transform.rotation = Quaternion.identity;
+            // Don't parent to DigArea - keep it at world position
+            // _unifiedSoilObject.transform.SetParent(transform);
+
+            Debug.Log($"[UnifiedSoilSetup] Created GameObject 'UnifiedSoilTerrain' at {soilPosition}");
+
+            // Set layer to Ground for raycasting (or Default if Ground doesn't exist)
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer != -1)
+            {
+                _unifiedSoilObject.layer = groundLayer;
+                Debug.Log($"[UnifiedSoilSetup] Set layer to 'Ground' ({groundLayer})");
+            }
+            else
+            {
+                // Try "Default" layer
+                _unifiedSoilObject.layer = 0;
+                Debug.Log($"[UnifiedSoilSetup] 'Ground' layer not found, using Default (0)");
+            }
+
+            // Add and configure UnifiedSoilTerrain component
+            var soilTerrain = _unifiedSoilObject.AddComponent<UnifiedSoilTerrain>();
+            Debug.Log($"[UnifiedSoilSetup] Added UnifiedSoilTerrain component");
+
+            // Configure via reflection since fields are serialized
+            var radiusField = typeof(UnifiedSoilTerrain).GetField("radius", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var depthField = typeof(UnifiedSoilTerrain).GetField("depth", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var radialField = typeof(UnifiedSoilTerrain).GetField("radialSegments", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var vertField = typeof(UnifiedSoilTerrain).GetField("verticalSegments", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var digRadField = typeof(UnifiedSoilTerrain).GetField("digRadius", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var digDepthField = typeof(UnifiedSoilTerrain).GetField("digDepthPerHit", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var maxDefField = typeof(UnifiedSoilTerrain).GetField("maxDeformation", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
+            bool allFieldsFound = radiusField != null && depthField != null && radialField != null &&
+                                  vertField != null && digRadField != null && digDepthField != null && maxDefField != null;
+
+            if (!allFieldsFound)
+            {
+                Debug.LogError("[UnifiedSoilSetup] FAILED to find all reflection fields! Check UnifiedSoilTerrain field names.");
+            }
+
+            if (radiusField != null) radiusField.SetValue(soilTerrain, soilRadius);
+            if (depthField != null) depthField.SetValue(soilTerrain, soilDepth);
+            if (radialField != null) radialField.SetValue(soilTerrain, radialSegments);
+            if (vertField != null) vertField.SetValue(soilTerrain, verticalSegments);
+            if (digRadField != null) digRadField.SetValue(soilTerrain, digRadius);
+            if (digDepthField != null) digDepthField.SetValue(soilTerrain, digDepthPerHit);
+            if (maxDefField != null) maxDefField.SetValue(soilTerrain, maxDeformation);
+
+            Debug.Log($"[UnifiedSoilSetup] *** UNIFIED SOIL CREATED SUCCESSFULLY ***");
+            Debug.Log($"[UnifiedSoilSetup]   World Position: {_unifiedSoilObject.transform.position}");
+            Debug.Log($"[UnifiedSoilSetup]   Radius: {soilRadius}, Depth: {soilDepth}");
+            Debug.Log($"[UnifiedSoilSetup]   Segments: radial={radialSegments}, vertical={verticalSegments}");
+            Debug.Log($"[UnifiedSoilSetup]   Dig settings: radius={digRadius}, depth/hit={digDepthPerHit}, maxDef={maxDeformation}");
+            Debug.Log($"[UnifiedSoilSetup]   Layer: {LayerMask.LayerToName(_unifiedSoilObject.layer)} ({_unifiedSoilObject.layer})");
+
+            // Verify components were added
+            var meshFilter = _unifiedSoilObject.GetComponent<MeshFilter>();
+            var meshRenderer = _unifiedSoilObject.GetComponent<MeshRenderer>();
+            var meshCollider = _unifiedSoilObject.GetComponent<MeshCollider>();
+
+            Debug.Log($"[UnifiedSoilSetup] Component check: MeshFilter={meshFilter != null}, MeshRenderer={meshRenderer != null}, MeshCollider={meshCollider != null}");
+        }
+
+        [ContextMenu("Reset to Old System")]
+        public void ResetToOldSystem()
+        {
+            // Re-enable old systems
+            var deformers = FindObjectsOfType<DigSurfaceDeformer>(true);
+            foreach (var deformer in deformers)
+            {
+                deformer.enabled = true;
+            }
+
+            var terrains = FindObjectsOfType<DeformableDigTerrain>(true);
+            foreach (var terrain in terrains)
+            {
+                terrain.enabled = true;
+                var renderer = terrain.GetComponent<MeshRenderer>();
+                if (renderer != null) renderer.enabled = true;
+                var collider = terrain.GetComponent<MeshCollider>();
+                if (collider != null) collider.enabled = true;
+            }
+
+            var wallTerrains = FindObjectsOfType<WallDeformableTerrain>(true);
+            foreach (var wall in wallTerrains)
+            {
+                wall.enabled = true;
+                var renderer = wall.GetComponent<MeshRenderer>();
+                if (renderer != null) renderer.enabled = true;
+                var collider = wall.GetComponent<MeshCollider>();
+                if (collider != null) collider.enabled = true;
+            }
+
+            // Re-enable shaft walls
+            var shaftRoot = GameObject.Find("DigShaftRoot");
+            if (shaftRoot != null)
+            {
+                foreach (Transform child in shaftRoot.transform)
+                {
+                    if (child.name.StartsWith("ShaftWall_"))
+                    {
+                        child.gameObject.SetActive(true);
+                    }
+                }
+            }
+
+            // Destroy unified soil
+            if (_unifiedSoilObject != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_unifiedSoilObject);
+                else
+                    DestroyImmediate(_unifiedSoilObject);
+            }
+
+            var existingUnified = FindObjectOfType<UnifiedSoilTerrain>();
+            if (existingUnified != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(existingUnified.gameObject);
+                else
+                    DestroyImmediate(existingUnified.gameObject);
+            }
+
+            Debug.Log("[UnifiedSoilSetup] Reset to old system complete.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = transform.position;
+
+            // Draw soil boundary
+            Gizmos.color = Color.green;
+            DrawGizmoCircle(center, soilRadius, 32);
+
+            // Draw bottom
+            Gizmos.color = Color.cyan;
+            DrawGizmoCircle(center + Vector3.down * soilDepth, soilRadius, 32);
+
+            // Draw vertical lines
+            Gizmos.color = Color.yellow;
+            for (int i = 0; i < 8; i++)
+            {
+                float angle = i * 45f * Mathf.Deg2Rad;
+                Vector3 offset = new Vector3(Mathf.Cos(angle) * soilRadius, 0, Mathf.Sin(angle) * soilRadius);
+                Gizmos.DrawLine(center + offset, center + offset + Vector3.down * soilDepth);
+            }
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

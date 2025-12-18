@@ -1,0 +1,493 @@
+using UnityEngine;
+using UnderTheFloor.Digging;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// Generates a vertical dig shaft (cylindrical walls) under the dig area.
+    /// Creates multiple wall segments to approximate a rounded shaft.
+    /// </summary>
+    public class DigShaftGenerator : MonoBehaviour
+    {
+        [Header("Shaft Dimensions")]
+        [Tooltip("Inner radius of the shaft (should match dig area size / 2)")]
+        [SerializeField] private float shaftRadius = 5.5f;
+
+        [Tooltip("Total depth of the shaft in world units")]
+        [SerializeField] private float shaftDepth = 50f;
+
+        [Tooltip("Thickness of the shaft walls")]
+        [SerializeField] private float wallThickness = 1f;
+
+        [Tooltip("Number of wall segments (4 = square, 8 = octagon, 16+ = more circular)")]
+        [SerializeField] private int wallSegments = 8;
+
+        [Header("Position")]
+        [Tooltip("Y position where shaft starts (basement floor level)")]
+        [SerializeField] private float shaftTopY = -3.1f;
+
+        [Tooltip("X/Z center of the shaft (should match dig area center)")]
+        [SerializeField] private Vector2 shaftCenter = Vector2.zero;
+
+        [Header("Materials")]
+        [SerializeField] private Material shaftWallMaterial;
+        [SerializeField] private Color defaultWallColor = new Color(0.25f, 0.18f, 0.12f); // Dark brown/soil
+
+        [Header("Options")]
+        [SerializeField] private bool generateOnStart = true;
+        [SerializeField] private bool addColliders = true;
+        [SerializeField] private bool makeWallsDiggable = true;
+        [SerializeField] private bool showDebugLogs = true;
+
+        private GameObject _shaftRoot;
+        private bool _isGenerated = false;
+
+        public GameObject ShaftRoot => _shaftRoot;
+        public float ShaftRadius => shaftRadius;
+        public float ShaftDepth => shaftDepth;
+
+        private void Start()
+        {
+            if (generateOnStart)
+            {
+                // Delay slightly to allow other systems to initialize
+                Invoke(nameof(GenerateShaft), 0.1f);
+            }
+        }
+
+        [ContextMenu("Generate Dig Shaft")]
+        public void GenerateShaft()
+        {
+            if (_isGenerated)
+            {
+                if (showDebugLogs)
+                    Debug.Log("[DigShaftGenerator] Shaft already generated.");
+                return;
+            }
+
+            // Check if DigShaftRoot was already created by another script (e.g., BasementResizer)
+            GameObject existingShaft = GameObject.Find("DigShaftRoot");
+            if (existingShaft != null)
+            {
+                if (showDebugLogs)
+                    Debug.Log("[DigShaftGenerator] DigShaftRoot already exists (created by another script). Skipping.");
+                _shaftRoot = existingShaft;
+                _isGenerated = true;
+                return;
+            }
+
+            // Auto-detect shaft center from DigArea if not set
+            AutoDetectParameters();
+
+            // Create root object
+            _shaftRoot = new GameObject("DigShaftRoot");
+            _shaftRoot.transform.position = new Vector3(shaftCenter.x, shaftTopY, shaftCenter.y);
+            _shaftRoot.transform.SetParent(transform);
+
+            // Generate wall segments
+            GenerateWallSegments();
+
+            // Generate floor at bottom (optional solid floor)
+            GenerateShaftFloor();
+
+            _isGenerated = true;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DigShaftGenerator] Generated shaft:");
+                Debug.Log($"  - Center: ({shaftCenter.x}, {shaftTopY}, {shaftCenter.y})");
+                Debug.Log($"  - Radius: {shaftRadius}, Depth: {shaftDepth}");
+                Debug.Log($"  - Wall segments: {wallSegments}");
+            }
+        }
+
+        private void AutoDetectParameters()
+        {
+            // Try to find DigSurfaceVisual for center and size
+            var digSurfaceVisual = GameObject.Find("DigSurfaceVisual");
+            if (digSurfaceVisual != null)
+            {
+                Vector3 pos = digSurfaceVisual.transform.position;
+                shaftCenter = new Vector2(pos.x, pos.z);
+
+                // Get dig area size from DigSurfaceDeformer if available
+                var deformer = digSurfaceVisual.GetComponent<Digging.DigSurfaceDeformer>();
+                if (deformer != null)
+                {
+                    float meshSize = deformer.GetMeshSize();
+                    // Shaft radius should be slightly larger than dig surface
+                    shaftRadius = (meshSize / 2f) + 0.5f;
+                }
+
+                if (showDebugLogs)
+                    Debug.Log($"[DigShaftGenerator] Auto-detected center from DigSurfaceVisual: ({shaftCenter.x}, {shaftCenter.y}), radius: {shaftRadius}");
+            }
+
+            // Try to find floor Y position from BasementFloor
+            var basementFloor = GameObject.Find("BasementFloor");
+            if (basementFloor != null)
+            {
+                shaftTopY = basementFloor.transform.position.y - 0.05f; // Just below floor
+                if (showDebugLogs)
+                    Debug.Log($"[DigShaftGenerator] Auto-detected shaftTopY from BasementFloor: {shaftTopY}");
+            }
+        }
+
+        private void GenerateWallSegments()
+        {
+            // Create walls in a circle pattern
+            float angleStep = 360f / wallSegments;
+            float outerRadius = shaftRadius + wallThickness;
+
+            for (int i = 0; i < wallSegments; i++)
+            {
+                float angle1 = i * angleStep * Mathf.Deg2Rad;
+                float angle2 = (i + 1) * angleStep * Mathf.Deg2Rad;
+
+                // Calculate segment corners
+                Vector3 inner1 = new Vector3(
+                    Mathf.Cos(angle1) * shaftRadius,
+                    0,
+                    Mathf.Sin(angle1) * shaftRadius
+                );
+                Vector3 inner2 = new Vector3(
+                    Mathf.Cos(angle2) * shaftRadius,
+                    0,
+                    Mathf.Sin(angle2) * shaftRadius
+                );
+                Vector3 outer1 = new Vector3(
+                    Mathf.Cos(angle1) * outerRadius,
+                    0,
+                    Mathf.Sin(angle1) * outerRadius
+                );
+                Vector3 outer2 = new Vector3(
+                    Mathf.Cos(angle2) * outerRadius,
+                    0,
+                    Mathf.Sin(angle2) * outerRadius
+                );
+
+                // Create wall segment
+                CreateWallSegment(i, inner1, inner2, outer1, outer2);
+            }
+        }
+
+        private void CreateWallSegment(int index, Vector3 inner1, Vector3 inner2, Vector3 outer1, Vector3 outer2)
+        {
+            GameObject wall = new GameObject($"ShaftWall_{index}");
+            wall.transform.SetParent(_shaftRoot.transform);
+
+            // Calculate width (arc length at inner radius)
+            float segmentWidth = Vector3.Distance(inner1, inner2);
+
+            // Position at the midpoint of inner edge, at shaft top (wall extends downward)
+            Vector3 midpointInner = (inner1 + inner2) / 2f;
+            wall.transform.localPosition = new Vector3(midpointInner.x, 0, midpointInner.z);
+
+            // Rotate to face inward (toward shaft center)
+            float facingAngle = Mathf.Atan2(midpointInner.z, midpointInner.x) * Mathf.Rad2Deg;
+            wall.transform.localRotation = Quaternion.Euler(0, -facingAngle + 90f, 0);
+
+            // Set layer
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer != -1)
+            {
+                wall.layer = groundLayer;
+            }
+
+            // Add WallDeformableTerrain for actual mesh deformation
+            if (makeWallsDiggable)
+            {
+                // Add WallDeformableTerrain directly (no reflection needed)
+                WallDeformableTerrain wallTerrain = wall.AddComponent<WallDeformableTerrain>();
+
+                // Configure the wall terrain dimensions
+                wallTerrain.SetDimensions(segmentWidth, shaftDepth);
+
+                if (showDebugLogs)
+                {
+                    Debug.Log($"[DigShaftGenerator] Added WallDeformableTerrain to ShaftWall_{index} (width={segmentWidth:F1}, height={shaftDepth:F1})");
+                }
+            }
+            else
+            {
+                // Non-diggable wall
+                CreateNonDeformableWall(wall, segmentWidth);
+            }
+        }
+
+        /// <summary>
+        /// Create a non-deformable wall segment (fallback when WallDeformableTerrain isn't available)
+        /// </summary>
+        private void CreateNonDeformableWall(GameObject wall, float segmentWidth)
+        {
+            MeshFilter meshFilter = wall.AddComponent<MeshFilter>();
+            MeshRenderer meshRenderer = wall.AddComponent<MeshRenderer>();
+
+            Mesh mesh = CreateWallMesh(segmentWidth, shaftDepth, wallThickness);
+            meshFilter.mesh = mesh;
+
+            if (shaftWallMaterial != null)
+            {
+                meshRenderer.material = shaftWallMaterial;
+            }
+            else
+            {
+                meshRenderer.material = CreateDefaultMaterial();
+            }
+
+            if (addColliders)
+            {
+                BoxCollider collider = wall.AddComponent<BoxCollider>();
+                collider.size = new Vector3(segmentWidth, shaftDepth, wallThickness);
+                collider.center = new Vector3(0, -shaftDepth / 2f, wallThickness / 2f);
+            }
+        }
+
+        private Mesh CreateWallMesh(float width, float height, float thickness)
+        {
+            Mesh mesh = new Mesh();
+            mesh.name = "ShaftWallMesh";
+
+            // Create a box mesh
+            float halfW = width / 2f;
+            float halfH = height / 2f;
+            float halfT = thickness / 2f;
+
+            Vector3[] vertices = new Vector3[]
+            {
+                // Front face (facing inward - toward player)
+                new Vector3(-halfW, -halfH, 0),
+                new Vector3(halfW, -halfH, 0),
+                new Vector3(halfW, halfH, 0),
+                new Vector3(-halfW, halfH, 0),
+
+                // Back face
+                new Vector3(halfW, -halfH, thickness),
+                new Vector3(-halfW, -halfH, thickness),
+                new Vector3(-halfW, halfH, thickness),
+                new Vector3(halfW, halfH, thickness),
+
+                // Left face
+                new Vector3(-halfW, -halfH, thickness),
+                new Vector3(-halfW, -halfH, 0),
+                new Vector3(-halfW, halfH, 0),
+                new Vector3(-halfW, halfH, thickness),
+
+                // Right face
+                new Vector3(halfW, -halfH, 0),
+                new Vector3(halfW, -halfH, thickness),
+                new Vector3(halfW, halfH, thickness),
+                new Vector3(halfW, halfH, 0),
+
+                // Top face
+                new Vector3(-halfW, halfH, 0),
+                new Vector3(halfW, halfH, 0),
+                new Vector3(halfW, halfH, thickness),
+                new Vector3(-halfW, halfH, thickness),
+
+                // Bottom face
+                new Vector3(-halfW, -halfH, thickness),
+                new Vector3(halfW, -halfH, thickness),
+                new Vector3(halfW, -halfH, 0),
+                new Vector3(-halfW, -halfH, 0),
+            };
+
+            int[] triangles = new int[]
+            {
+                // Front
+                0, 2, 1, 0, 3, 2,
+                // Back
+                4, 6, 5, 4, 7, 6,
+                // Left
+                8, 10, 9, 8, 11, 10,
+                // Right
+                12, 14, 13, 12, 15, 14,
+                // Top
+                16, 18, 17, 16, 19, 18,
+                // Bottom
+                20, 22, 21, 20, 23, 22
+            };
+
+            Vector2[] uvs = new Vector2[24];
+            for (int i = 0; i < 6; i++)
+            {
+                uvs[i * 4 + 0] = new Vector2(0, 0);
+                uvs[i * 4 + 1] = new Vector2(1, 0);
+                uvs[i * 4 + 2] = new Vector2(1, 1);
+                uvs[i * 4 + 3] = new Vector2(0, 1);
+            }
+
+            mesh.vertices = vertices;
+            mesh.triangles = triangles;
+            mesh.uv = uvs;
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            return mesh;
+        }
+
+        private void GenerateShaftFloor()
+        {
+            // Create a simple floor at the bottom of the shaft
+            GameObject floor = new GameObject("ShaftFloor");
+            floor.transform.SetParent(_shaftRoot.transform);
+            floor.transform.localPosition = new Vector3(0, -shaftDepth, 0);
+
+            // Create a disc/circular floor
+            MeshFilter meshFilter = floor.AddComponent<MeshFilter>();
+            MeshRenderer meshRenderer = floor.AddComponent<MeshRenderer>();
+
+            Mesh mesh = CreateCircularFloorMesh(shaftRadius, 16);
+            meshFilter.mesh = mesh;
+
+            if (shaftWallMaterial != null)
+            {
+                meshRenderer.material = shaftWallMaterial;
+            }
+            else
+            {
+                meshRenderer.material = CreateDefaultMaterial();
+            }
+
+            // Add collider for floor
+            if (addColliders)
+            {
+                MeshCollider collider = floor.AddComponent<MeshCollider>();
+                collider.sharedMesh = mesh;
+            }
+
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer != -1)
+            {
+                floor.layer = groundLayer;
+            }
+        }
+
+        private Mesh CreateCircularFloorMesh(float radius, int segments)
+        {
+            Mesh mesh = new Mesh();
+            mesh.name = "ShaftFloorMesh";
+
+            Vector3[] vertices = new Vector3[segments + 1];
+            int[] triangles = new int[segments * 3];
+            Vector2[] uvs = new Vector2[segments + 1];
+
+            // Center vertex
+            vertices[0] = Vector3.zero;
+            uvs[0] = new Vector2(0.5f, 0.5f);
+
+            // Edge vertices
+            for (int i = 0; i < segments; i++)
+            {
+                float angle = i * (360f / segments) * Mathf.Deg2Rad;
+                vertices[i + 1] = new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                uvs[i + 1] = new Vector2(Mathf.Cos(angle) * 0.5f + 0.5f, Mathf.Sin(angle) * 0.5f + 0.5f);
+            }
+
+            // Triangles (facing up)
+            for (int i = 0; i < segments; i++)
+            {
+                triangles[i * 3] = 0;
+                triangles[i * 3 + 1] = i + 1;
+                triangles[i * 3 + 2] = (i + 1) % segments + 1;
+            }
+
+            mesh.vertices = vertices;
+            mesh.triangles = triangles;
+            mesh.uv = uvs;
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            return mesh;
+        }
+
+        private Material CreateDefaultMaterial()
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+            {
+                shader = Shader.Find("Standard");
+            }
+
+            Material mat = new Material(shader);
+            mat.color = defaultWallColor;
+            mat.SetFloat("_Smoothness", 0.1f);
+            return mat;
+        }
+
+        /// <summary>
+        /// Update shaft dimensions and regenerate.
+        /// </summary>
+        public void RegenerateShaft(float newRadius, float newDepth)
+        {
+            // Destroy existing shaft
+            if (_shaftRoot != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_shaftRoot);
+                else
+                    DestroyImmediate(_shaftRoot);
+            }
+
+            _isGenerated = false;
+            shaftRadius = newRadius;
+            shaftDepth = newDepth;
+            GenerateShaft();
+        }
+
+        [ContextMenu("Destroy Shaft")]
+        public void DestroyShaft()
+        {
+            if (_shaftRoot != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_shaftRoot);
+                else
+                    DestroyImmediate(_shaftRoot);
+                _shaftRoot = null;
+            }
+            _isGenerated = false;
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = new Vector3(shaftCenter.x, shaftTopY, shaftCenter.y);
+
+            // Draw shaft opening
+            Gizmos.color = Color.yellow;
+            DrawCircle(center, shaftRadius, 32);
+
+            // Draw outer wall boundary
+            Gizmos.color = new Color(0.6f, 0.4f, 0.2f, 0.5f);
+            DrawCircle(center, shaftRadius + wallThickness, 32);
+
+            // Draw shaft depth
+            Gizmos.color = Color.cyan;
+            Vector3 bottomCenter = center + Vector3.down * shaftDepth;
+            DrawCircle(bottomCenter, shaftRadius, 32);
+
+            // Draw vertical lines
+            for (int i = 0; i < 8; i++)
+            {
+                float angle = i * 45f * Mathf.Deg2Rad;
+                Vector3 top = center + new Vector3(Mathf.Cos(angle) * shaftRadius, 0, Mathf.Sin(angle) * shaftRadius);
+                Vector3 bottom = bottomCenter + new Vector3(Mathf.Cos(angle) * shaftRadius, 0, Mathf.Sin(angle) * shaftRadius);
+                Gizmos.DrawLine(top, bottom);
+            }
+        }
+
+        private void DrawCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

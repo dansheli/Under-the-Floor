@@ -1,0 +1,660 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+using UnderTheFloor.Digging;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// Unified dig surface system that consolidates:
+    /// - Visual dig surface (the brown soil mesh that can deform)
+    /// - Solid collider (for player to stand on)
+    /// - Shaft walls (cylindrical enclosure)
+    /// - Floor hole (circular hole in basement floor)
+    ///
+    /// This replaces the fragmented system of DigPlatformSetup, DigShaftGenerator,
+    /// VerticalDiggingSetup, and BasementFloorHoleSetup.
+    /// </summary>
+    public class UnifiedDigSurface : MonoBehaviour
+    {
+        [Header("Surface Settings")]
+        [SerializeField] private float surfaceRadius = 3f;
+        [SerializeField] private float surfaceThickness = 0.3f;
+        [SerializeField] private int surfaceSegments = 32;
+        [SerializeField] private Color surfaceColor = new Color(0.45f, 0.32f, 0.18f, 1f);
+
+        [Header("Shaft Settings")]
+        [SerializeField] private float shaftDepth = 50f;
+        [SerializeField] private int shaftWallSegments = 16;
+        [SerializeField] private float wallThickness = 0.5f;
+        [SerializeField] private Color wallColor = new Color(0.3f, 0.22f, 0.15f, 1f);
+
+        [Header("Floor Hole Settings")]
+        [SerializeField] private float holeMargin = 0.1f; // Extra space around the surface
+
+        [Header("References")]
+        [SerializeField] private Transform basementFloor;
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+        [SerializeField] private bool disableOldSystems = true;
+
+        // Created objects
+        private GameObject _surfaceRoot;
+        private GameObject _platform;
+        private GameObject _shaftRoot;
+        private GameObject _floorHoleRoot;
+        private MeshCollider _platformCollider;
+
+        private bool _initialized = false;
+        private float _floorY;
+        private Vector3 _centerPosition;
+
+        // Public accessors
+        public Transform PlatformTransform => _platform?.transform;
+        public float SurfaceRadius => surfaceRadius;
+        public float FloorY => _floorY;
+
+        private void Start()
+        {
+            StartCoroutine(DelayedSetup());
+        }
+
+        private System.Collections.IEnumerator DelayedSetup()
+        {
+            // Wait for other systems to initialize
+            yield return null;
+            yield return null;
+
+            Setup();
+        }
+
+        [ContextMenu("Setup Unified Dig Surface")]
+        public void Setup()
+        {
+            if (_initialized)
+            {
+                if (showDebugLogs) Debug.Log("[UnifiedDigSurface] Already initialized.");
+                return;
+            }
+
+            Debug.Log("[UnifiedDigSurface] ===== STARTING UNIFIED DIG SURFACE SETUP =====");
+
+            // Step 1: Disable old systems
+            if (disableOldSystems)
+            {
+                DisableOldSystems();
+            }
+
+            // Step 2: Find floor and center position
+            FindReferences();
+
+            // Step 3: Create the unified surface
+            CreateSurfaceRoot();
+            CreatePlatform();
+            CreateShaftWalls();
+            CreateFloorHole();
+
+            // Step 4: Register with DepthVerticalMover
+            RegisterWithVerticalMover();
+
+            // Step 5: Log final state
+            LogFinalState();
+
+            _initialized = true;
+            Debug.Log("[UnifiedDigSurface] ===== SETUP COMPLETE =====");
+        }
+
+        private void DisableOldSystems()
+        {
+            Debug.Log("[UnifiedDigSurface] Disabling old systems...");
+
+            // Disable DigPlatformSetup
+            var digPlatformSetup = FindObjectOfType<DigPlatformSetup>();
+            if (digPlatformSetup != null)
+            {
+                digPlatformSetup.enabled = false;
+                // Destroy any platform it already created
+                if (digPlatformSetup.Platform != null)
+                {
+                    Destroy(digPlatformSetup.Platform);
+                }
+                Debug.Log("[UnifiedDigSurface] Disabled DigPlatformSetup");
+            }
+
+            // Disable DigShaftGenerator
+            var shaftGenerator = FindObjectOfType<DigShaftGenerator>();
+            if (shaftGenerator != null)
+            {
+                shaftGenerator.enabled = false;
+                if (shaftGenerator.ShaftRoot != null)
+                {
+                    Destroy(shaftGenerator.ShaftRoot);
+                }
+                Debug.Log("[UnifiedDigSurface] Disabled DigShaftGenerator");
+            }
+
+            // Disable VerticalDiggingSetup
+            var verticalSetup = FindObjectOfType<VerticalDiggingSetup>();
+            if (verticalSetup != null)
+            {
+                verticalSetup.enabled = false;
+                Debug.Log("[UnifiedDigSurface] Disabled VerticalDiggingSetup");
+            }
+
+            // Disable BasementFloorHoleSetup
+            var floorHoleSetup = FindObjectOfType<BasementFloorHoleSetup>();
+            if (floorHoleSetup != null)
+            {
+                floorHoleSetup.enabled = false;
+                Debug.Log("[UnifiedDigSurface] Disabled BasementFloorHoleSetup");
+            }
+
+            // Remove existing shaft roots
+            GameObject existingShaft = GameObject.Find("DigShaftRoot");
+            if (existingShaft != null)
+            {
+                Destroy(existingShaft);
+                Debug.Log("[UnifiedDigSurface] Destroyed existing DigShaftRoot");
+            }
+
+            // Remove existing floor roots
+            GameObject existingFloorRoot = GameObject.Find("BasementFloorRoot");
+            if (existingFloorRoot != null)
+            {
+                Destroy(existingFloorRoot);
+                Debug.Log("[UnifiedDigSurface] Destroyed existing BasementFloorRoot");
+            }
+
+            // Remove old DigPlatform
+            GameObject existingPlatform = GameObject.Find("DigPlatform");
+            if (existingPlatform != null)
+            {
+                Destroy(existingPlatform);
+                Debug.Log("[UnifiedDigSurface] Destroyed existing DigPlatform");
+            }
+        }
+
+        private void FindReferences()
+        {
+            // Find basement floor
+            if (basementFloor == null)
+            {
+                GameObject floor = GameObject.Find("BasementFloor");
+                if (floor != null)
+                {
+                    basementFloor = floor.transform;
+                }
+            }
+
+            if (basementFloor != null)
+            {
+                _floorY = basementFloor.position.y;
+                _centerPosition = new Vector3(0, _floorY, 0);
+
+                if (showDebugLogs)
+                    Debug.Log($"[UnifiedDigSurface] Found basement floor at Y={_floorY}");
+            }
+            else
+            {
+                _floorY = -3.1f;
+                _centerPosition = new Vector3(0, _floorY, 0);
+                Debug.LogWarning("[UnifiedDigSurface] BasementFloor not found, using default Y=-3.1");
+            }
+
+            // Try to get radius from existing DigSurfaceDeformer
+            var deformer = FindObjectOfType<DigSurfaceDeformer>();
+            if (deformer != null)
+            {
+                float meshSize = deformer.GetMeshSize();
+                surfaceRadius = meshSize / 2f;
+                _centerPosition = new Vector3(
+                    deformer.transform.position.x,
+                    _floorY,
+                    deformer.transform.position.z
+                );
+
+                if (showDebugLogs)
+                    Debug.Log($"[UnifiedDigSurface] Got radius {surfaceRadius} from DigSurfaceDeformer at {deformer.transform.position}");
+            }
+
+            // Alternative: get from DigArea
+            GameObject digArea = GameObject.Find("DigArea");
+            if (digArea != null)
+            {
+                _centerPosition = new Vector3(
+                    digArea.transform.position.x,
+                    _floorY,
+                    digArea.transform.position.z
+                );
+            }
+        }
+
+        private void CreateSurfaceRoot()
+        {
+            _surfaceRoot = new GameObject("UnifiedDigSurfaceRoot");
+            _surfaceRoot.transform.position = _centerPosition;
+
+            if (showDebugLogs)
+                Debug.Log($"[UnifiedDigSurface] Created surface root at {_centerPosition}");
+        }
+
+        private void CreatePlatform()
+        {
+            _platform = new GameObject("DigPlatform");
+            _platform.transform.SetParent(_surfaceRoot.transform, false);
+            _platform.transform.localPosition = Vector3.zero;
+
+            // Add mesh components
+            MeshFilter meshFilter = _platform.AddComponent<MeshFilter>();
+            MeshRenderer meshRenderer = _platform.AddComponent<MeshRenderer>();
+
+            // Create circular platform mesh
+            Mesh platformMesh = CreateCircularPlatformMesh(surfaceRadius, surfaceThickness, surfaceSegments);
+            meshFilter.mesh = platformMesh;
+
+            // Create material
+            Material mat = CreateMaterial(surfaceColor);
+            meshRenderer.material = mat;
+
+            // Add solid mesh collider
+            _platformCollider = _platform.AddComponent<MeshCollider>();
+            _platformCollider.sharedMesh = platformMesh;
+            _platformCollider.convex = false; // Non-convex for accurate collision
+
+            // Set layer
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer == -1) groundLayer = 0; // Default layer
+            _platform.layer = groundLayer;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[UnifiedDigSurface] Created platform:");
+                Debug.Log($"  - Position: {_platform.transform.position}");
+                Debug.Log($"  - Radius: {surfaceRadius}");
+                Debug.Log($"  - Layer: {LayerMask.LayerToName(_platform.layer)}");
+            }
+        }
+
+        private Mesh CreateCircularPlatformMesh(float radius, float thickness, int segments)
+        {
+            Mesh mesh = new Mesh();
+            mesh.name = "UnifiedDigPlatformMesh";
+
+            // Create cylinder (disc with thickness)
+            int vertexCount = (segments + 1) * 2 + 2;
+            Vector3[] vertices = new Vector3[vertexCount];
+            Vector2[] uvs = new Vector2[vertexCount];
+
+            float halfThickness = thickness / 2f;
+
+            // Top center
+            vertices[0] = new Vector3(0, halfThickness, 0);
+            uvs[0] = new Vector2(0.5f, 0.5f);
+
+            // Bottom center
+            vertices[1] = new Vector3(0, -halfThickness, 0);
+            uvs[1] = new Vector2(0.5f, 0.5f);
+
+            // Ring vertices
+            for (int i = 0; i <= segments; i++)
+            {
+                float angle = (float)i / segments * Mathf.PI * 2f;
+                float x = Mathf.Cos(angle) * radius;
+                float z = Mathf.Sin(angle) * radius;
+
+                // Top ring
+                vertices[2 + i] = new Vector3(x, halfThickness, z);
+                uvs[2 + i] = new Vector2(Mathf.Cos(angle) * 0.5f + 0.5f, Mathf.Sin(angle) * 0.5f + 0.5f);
+
+                // Bottom ring
+                vertices[2 + segments + 1 + i] = new Vector3(x, -halfThickness, z);
+                uvs[2 + segments + 1 + i] = uvs[2 + i];
+            }
+
+            // Create triangles
+            int[] triangles = new int[segments * 12];
+            int triIndex = 0;
+
+            for (int i = 0; i < segments; i++)
+            {
+                int topCurrent = 2 + i;
+                int topNext = 2 + i + 1;
+                int bottomCurrent = 2 + segments + 1 + i;
+                int bottomNext = 2 + segments + 1 + i + 1;
+
+                // Top face
+                triangles[triIndex++] = 0;
+                triangles[triIndex++] = topCurrent;
+                triangles[triIndex++] = topNext;
+
+                // Bottom face
+                triangles[triIndex++] = 1;
+                triangles[triIndex++] = bottomNext;
+                triangles[triIndex++] = bottomCurrent;
+
+                // Side faces
+                triangles[triIndex++] = topCurrent;
+                triangles[triIndex++] = bottomCurrent;
+                triangles[triIndex++] = topNext;
+
+                triangles[triIndex++] = topNext;
+                triangles[triIndex++] = bottomCurrent;
+                triangles[triIndex++] = bottomNext;
+            }
+
+            mesh.vertices = vertices;
+            mesh.uv = uvs;
+            mesh.triangles = triangles;
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            return mesh;
+        }
+
+        private void CreateShaftWalls()
+        {
+            _shaftRoot = new GameObject("DigShaftRoot");
+            // Position shaft at floor level (NOT below!)
+            _shaftRoot.transform.position = new Vector3(_centerPosition.x, _floorY, _centerPosition.z);
+
+            Material wallMat = CreateMaterial(wallColor);
+            float shaftRadius = surfaceRadius + holeMargin + wallThickness;
+
+            // Create wall segments
+            float angleStep = 360f / shaftWallSegments;
+
+            for (int i = 0; i < shaftWallSegments; i++)
+            {
+                float angle1 = i * angleStep * Mathf.Deg2Rad;
+                float angle2 = (i + 1) * angleStep * Mathf.Deg2Rad;
+                float midAngle = (angle1 + angle2) / 2f;
+
+                // Position at outer edge
+                Vector3 midpoint = new Vector3(
+                    Mathf.Cos(midAngle) * shaftRadius,
+                    0,
+                    Mathf.Sin(midAngle) * shaftRadius
+                );
+
+                float segmentWidth = 2f * shaftRadius * Mathf.Sin(angleStep * Mathf.Deg2Rad / 2f);
+
+                // Create wall segment
+                GameObject wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                wall.name = $"ShaftWall_{i}";
+                wall.transform.SetParent(_shaftRoot.transform);
+
+                // Position: Walls extend DOWN from floor level
+                // The top of the wall is at Y=0 (local, which is floor level)
+                // Center of wall is at -shaftDepth/2
+                wall.transform.localPosition = new Vector3(
+                    midpoint.x,
+                    -shaftDepth / 2f, // Center point vertically
+                    midpoint.z
+                );
+
+                // Scale: width, full depth, thickness
+                wall.transform.localScale = new Vector3(segmentWidth * 1.1f, shaftDepth, wallThickness);
+
+                // Rotate to face center
+                float facingAngle = Mathf.Atan2(midpoint.z, midpoint.x) * Mathf.Rad2Deg;
+                wall.transform.localRotation = Quaternion.Euler(0, -facingAngle + 90f, 0);
+
+                // Apply material
+                wall.GetComponent<Renderer>().material = wallMat;
+
+                // Set layer
+                int groundLayer = LayerMask.NameToLayer("Ground");
+                if (groundLayer != -1) wall.layer = groundLayer;
+            }
+
+            // Create shaft floor at bottom
+            GameObject shaftFloor = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            shaftFloor.name = "ShaftFloor";
+            shaftFloor.transform.SetParent(_shaftRoot.transform);
+            shaftFloor.transform.localPosition = new Vector3(0, -shaftDepth - 0.25f, 0);
+            shaftFloor.transform.localScale = new Vector3(shaftRadius * 2f, 0.5f, shaftRadius * 2f);
+            shaftFloor.GetComponent<Renderer>().material = wallMat;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[UnifiedDigSurface] Created shaft walls:");
+                Debug.Log($"  - Position (top): Y={_floorY}");
+                Debug.Log($"  - Radius: {shaftRadius}");
+                Debug.Log($"  - Depth: {shaftDepth}");
+                Debug.Log($"  - Segments: {shaftWallSegments}");
+            }
+        }
+
+        private void CreateFloorHole()
+        {
+            // Disable original basement floor
+            if (basementFloor != null)
+            {
+                basementFloor.gameObject.SetActive(false);
+            }
+
+            // Get floor dimensions from original floor
+            float floorSizeX = 30f;
+            float floorSizeZ = 22f;
+            float floorThickness = 0.2f;
+
+            if (basementFloor != null)
+            {
+                floorSizeX = basementFloor.localScale.x;
+                floorSizeZ = basementFloor.localScale.z;
+                floorThickness = basementFloor.localScale.y;
+            }
+
+            _floorHoleRoot = new GameObject("BasementFloorRoot");
+            _floorHoleRoot.transform.position = new Vector3(_centerPosition.x, _floorY, _centerPosition.z);
+
+            // Get material from original floor
+            Material floorMat = GetFloorMaterial();
+
+            // Calculate hole radius (slightly larger than surface to avoid z-fighting)
+            float holeRadius = surfaceRadius + holeMargin;
+
+            // Create 4 floor pieces around the circular hole
+            float floorCenterX = basementFloor != null ? basementFloor.position.x : 0;
+            float floorCenterZ = basementFloor != null ? basementFloor.position.z : 0;
+
+            float floorMinX = floorCenterX - floorSizeX / 2;
+            float floorMaxX = floorCenterX + floorSizeX / 2;
+            float floorMinZ = floorCenterZ - floorSizeZ / 2;
+            float floorMaxZ = floorCenterZ + floorSizeZ / 2;
+
+            // North piece
+            float northDepth = floorMaxZ - (_centerPosition.z + holeRadius);
+            if (northDepth > 0.1f)
+            {
+                CreateFloorPiece("Floor_North", floorMat,
+                    new Vector3(floorCenterX, _floorY, (_centerPosition.z + holeRadius) + northDepth / 2f),
+                    new Vector3(floorSizeX, floorThickness, northDepth));
+            }
+
+            // South piece
+            float southDepth = (_centerPosition.z - holeRadius) - floorMinZ;
+            if (southDepth > 0.1f)
+            {
+                CreateFloorPiece("Floor_South", floorMat,
+                    new Vector3(floorCenterX, _floorY, floorMinZ + southDepth / 2f),
+                    new Vector3(floorSizeX, floorThickness, southDepth));
+            }
+
+            // East piece (between hole Z bounds)
+            float eastWidth = floorMaxX - (_centerPosition.x + holeRadius);
+            if (eastWidth > 0.1f)
+            {
+                CreateFloorPiece("Floor_East", floorMat,
+                    new Vector3((_centerPosition.x + holeRadius) + eastWidth / 2f, _floorY, _centerPosition.z),
+                    new Vector3(eastWidth, floorThickness, holeRadius * 2f));
+            }
+
+            // West piece (between hole Z bounds)
+            float westWidth = (_centerPosition.x - holeRadius) - floorMinX;
+            if (westWidth > 0.1f)
+            {
+                CreateFloorPiece("Floor_West", floorMat,
+                    new Vector3(floorMinX + westWidth / 2f, _floorY, _centerPosition.z),
+                    new Vector3(westWidth, floorThickness, holeRadius * 2f));
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[UnifiedDigSurface] Created floor with hole:");
+                Debug.Log($"  - Hole radius: {holeRadius}");
+                Debug.Log($"  - Hole center: ({_centerPosition.x}, {_centerPosition.z})");
+            }
+        }
+
+        private void CreateFloorPiece(string name, Material material, Vector3 position, Vector3 scale)
+        {
+            GameObject piece = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            piece.name = name;
+            piece.transform.SetParent(_floorHoleRoot.transform, true);
+            piece.transform.position = position;
+            piece.transform.localScale = scale;
+
+            if (basementFloor != null)
+                piece.layer = basementFloor.gameObject.layer;
+
+            if (material != null)
+                piece.GetComponent<Renderer>().material = material;
+
+            if (showDebugLogs)
+                Debug.Log($"[UnifiedDigSurface] Created {name}: pos={position}, scale={scale}");
+        }
+
+        private Material GetFloorMaterial()
+        {
+            if (basementFloor != null)
+            {
+                Renderer renderer = basementFloor.GetComponent<Renderer>();
+                if (renderer != null && renderer.sharedMaterial != null)
+                {
+                    return new Material(renderer.sharedMaterial);
+                }
+            }
+
+            return CreateMaterial(new Color(0.4f, 0.35f, 0.3f));
+        }
+
+        private Material CreateMaterial(Color color)
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+                shader = Shader.Find("Standard");
+
+            Material mat = new Material(shader);
+            mat.color = color;
+            mat.SetColor("_BaseColor", color);
+            mat.SetFloat("_Smoothness", 0.1f);
+            return mat;
+        }
+
+        private void RegisterWithVerticalMover()
+        {
+            var mover = FindObjectOfType<DepthVerticalMover>();
+            if (mover != null)
+            {
+                // Use reflection to set the platform transform
+                var field = typeof(DepthVerticalMover).GetField("digPlatformTransform",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (field != null)
+                {
+                    field.SetValue(mover, _platform.transform);
+                    Debug.Log("[UnifiedDigSurface] Registered platform with DepthVerticalMover");
+                }
+            }
+            else
+            {
+                Debug.LogWarning("[UnifiedDigSurface] DepthVerticalMover not found!");
+            }
+        }
+
+        private void LogFinalState()
+        {
+            Debug.Log("[UnifiedDigSurface] ===== FINAL STATE =====");
+            Debug.Log($"  Platform: {_platform.transform.position}");
+            Debug.Log($"  Shaft Root: {_shaftRoot.transform.position}");
+            Debug.Log($"  Floor Y: {_floorY}");
+            Debug.Log($"  Surface Radius: {surfaceRadius}");
+
+            // Verify alignment
+            float platformTopY = _platform.transform.position.y + surfaceThickness / 2f;
+            float shaftTopY = _shaftRoot.transform.position.y;
+
+            if (Mathf.Abs(platformTopY - _floorY) < 0.1f)
+                Debug.Log("  [OK] Platform top aligned with floor");
+            else
+                Debug.LogWarning($"  [WARNING] Platform top Y={platformTopY}, Floor Y={_floorY}");
+
+            if (Mathf.Abs(shaftTopY - _floorY) < 0.01f)
+                Debug.Log("  [OK] Shaft walls start at floor level");
+            else
+                Debug.LogWarning($"  [WARNING] Shaft top Y={shaftTopY}, Floor Y={_floorY}");
+        }
+
+        [ContextMenu("Reset Unified Dig Surface")]
+        public void Reset()
+        {
+            if (_surfaceRoot != null) Destroy(_surfaceRoot);
+            if (_shaftRoot != null) Destroy(_shaftRoot);
+            if (_floorHoleRoot != null) Destroy(_floorHoleRoot);
+
+            if (basementFloor != null)
+                basementFloor.gameObject.SetActive(true);
+
+            _initialized = false;
+            Debug.Log("[UnifiedDigSurface] Reset complete.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = _centerPosition != Vector3.zero ? _centerPosition : transform.position;
+            if (basementFloor != null)
+                center.y = basementFloor.position.y;
+
+            // Draw surface radius
+            Gizmos.color = Color.green;
+            DrawGizmoCircle(center, surfaceRadius);
+
+            // Draw hole edge
+            Gizmos.color = Color.yellow;
+            DrawGizmoCircle(center, surfaceRadius + holeMargin);
+
+            // Draw shaft outer edge
+            Gizmos.color = Color.red;
+            DrawGizmoCircle(center, surfaceRadius + holeMargin + wallThickness);
+
+            // Draw shaft depth
+            Vector3 bottom = center + Vector3.down * shaftDepth;
+            Gizmos.color = Color.cyan;
+            DrawGizmoCircle(bottom, surfaceRadius);
+
+            // Draw vertical lines
+            for (int i = 0; i < 8; i++)
+            {
+                float angle = i * 45f * Mathf.Deg2Rad;
+                Vector3 top = center + new Vector3(Mathf.Cos(angle) * surfaceRadius, 0, Mathf.Sin(angle) * surfaceRadius);
+                Vector3 bot = bottom + new Vector3(Mathf.Cos(angle) * surfaceRadius, 0, Mathf.Sin(angle) * surfaceRadius);
+                Gizmos.DrawLine(top, bot);
+            }
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius)
+        {
+            int segments = 32;
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

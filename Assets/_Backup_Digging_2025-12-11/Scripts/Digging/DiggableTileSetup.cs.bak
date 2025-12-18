@@ -1,0 +1,149 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Attach to a GameObject to make it a diggable tile
+    /// </summary>
+    [RequireComponent(typeof(Collider))]
+    public class DiggableTileSetup : MonoBehaviour
+    {
+        [Header("Tile Settings")]
+        [SerializeField] private int depth = 0;
+        [SerializeField] private bool isDug = false;
+
+        [Header("Visuals")]
+        [SerializeField] private Material undugMaterial;
+        [SerializeField] private Material dugMaterial;
+        [SerializeField] private GameObject undugVisual;
+        [SerializeField] private GameObject dugVisual;
+
+        [Header("Resource")]
+        [SerializeField] private ResourceType containedResource = ResourceType.Dirt;
+        [SerializeField] private int resourceAmount = 1;
+
+        private MeshRenderer meshRenderer;
+        private bool hasBeenDug = false;
+
+        public int Depth => depth;
+        public bool CanDig => !hasBeenDug && !isDug;
+        public ResourceType Resource => containedResource;
+        public int Amount => resourceAmount;
+
+        private void Awake()
+        {
+            meshRenderer = GetComponent<MeshRenderer>();
+
+            // Set initial layer for digging raycast
+            gameObject.layer = LayerMask.NameToLayer("Default");
+
+            UpdateVisuals();
+        }
+
+        public void SetDepth(int newDepth)
+        {
+            depth = newDepth;
+            DetermineResource();
+        }
+
+        private void DetermineResource()
+        {
+            // Determine resource based on depth
+            if (depth <= 5)
+            {
+                containedResource = ResourceType.Dirt;
+                resourceAmount = Random.Range(1, 4);
+            }
+            else if (depth <= 10)
+            {
+                containedResource = Random.value > 0.7f ? ResourceType.Clay : ResourceType.Dirt;
+                resourceAmount = Random.Range(1, 3);
+            }
+            else if (depth <= 20)
+            {
+                float roll = Random.value;
+                if (roll > 0.8f) containedResource = ResourceType.Coal;
+                else if (roll > 0.5f) containedResource = ResourceType.Clay;
+                else containedResource = ResourceType.Dirt;
+                resourceAmount = Random.Range(1, 3);
+            }
+            else if (depth <= 30)
+            {
+                float roll = Random.value;
+                if (roll > 0.85f) containedResource = ResourceType.IronOre;
+                else if (roll > 0.6f) containedResource = ResourceType.Coal;
+                else containedResource = ResourceType.Clay;
+                resourceAmount = Random.Range(1, 2);
+            }
+            else if (depth <= 40)
+            {
+                float roll = Random.value;
+                if (roll > 0.9f) containedResource = ResourceType.Copper;
+                else if (roll > 0.7f) containedResource = ResourceType.IronOre;
+                else containedResource = ResourceType.Coal;
+                resourceAmount = Random.Range(1, 2);
+            }
+            else
+            {
+                float roll = Random.value;
+                if (roll > 0.95f) containedResource = ResourceType.Gold;
+                else if (roll > 0.85f) containedResource = ResourceType.Silver;
+                else if (roll > 0.7f) containedResource = ResourceType.Copper;
+                else containedResource = ResourceType.IronOre;
+                resourceAmount = 1;
+            }
+        }
+
+        public void OnDug()
+        {
+            if (hasBeenDug) return;
+
+            hasBeenDug = true;
+            isDug = true;
+
+            // Give resource to player
+            Inventory.InventorySystem.Instance?.AddResource(containedResource, resourceAmount);
+
+            UpdateVisuals();
+
+            // Notify game manager of depth
+            Managers.GameManager.Instance?.UpdateDepth(depth);
+        }
+
+        private void UpdateVisuals()
+        {
+            if (undugVisual != null) undugVisual.SetActive(!hasBeenDug);
+            if (dugVisual != null) dugVisual.SetActive(hasBeenDug);
+
+            if (meshRenderer != null)
+            {
+                if (hasBeenDug && dugMaterial != null)
+                {
+                    meshRenderer.material = dugMaterial;
+                }
+                else if (!hasBeenDug && undugMaterial != null)
+                {
+                    meshRenderer.material = undugMaterial;
+                }
+            }
+        }
+
+        public void ResetTile()
+        {
+            hasBeenDug = false;
+            isDug = false;
+            UpdateVisuals();
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Gizmos.color = hasBeenDug ? Color.gray : new Color(0.6f, 0.4f, 0.2f); // Brown color
+            Gizmos.DrawWireCube(transform.position, transform.localScale);
+
+            // Show depth
+            #if UNITY_EDITOR
+            UnityEditor.Handles.Label(transform.position + Vector3.up * 0.5f, $"Depth: {depth}m\n{containedResource}");
+            #endif
+        }
+    }
+}

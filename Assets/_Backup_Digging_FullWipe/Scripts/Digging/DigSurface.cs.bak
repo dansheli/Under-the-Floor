@@ -1,0 +1,210 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// A surface at floor level that acts as the entry point for digging.
+    /// Place this on a flat plane/quad at the floor where digging should occur.
+    /// When the player interacts with this surface, it exposes the first layer of tiles below.
+    /// </summary>
+    public class DigSurface : MonoBehaviour
+    {
+        [Header("Settings")]
+        [SerializeField] private bool autoExposeOnStart = true;
+        [SerializeField] private bool hideAfterExpose = false;
+        [SerializeField] private bool autoCreateVisual = true;
+        [SerializeField] private Vector3 surfaceSize = new Vector3(5f, 0.1f, 5f);
+
+        [Header("Visual")]
+        [SerializeField] private Material digSurfaceMaterial;
+        [SerializeField] private Color surfaceColor = new Color(0.45f, 0.3f, 0.15f, 1f); // Dirt brown
+
+        private MeshRenderer meshRenderer;
+        private bool hasExposed = false;
+
+        private void Awake()
+        {
+            // Auto-create visual if needed
+            if (autoCreateVisual)
+            {
+                CreateVisualSurface();
+            }
+
+            meshRenderer = GetComponent<MeshRenderer>();
+
+            // Ensure we have a collider for raycasting
+            Collider col = GetComponent<Collider>();
+            if (col == null)
+            {
+                BoxCollider box = gameObject.AddComponent<BoxCollider>();
+                box.size = surfaceSize;
+                box.center = Vector3.zero;
+                col = box;
+                Debug.Log("[DigSurface] Auto-created BoxCollider");
+            }
+            col.isTrigger = true; // Trigger so player can pass through - raycast uses QueryTriggerInteraction.Collide
+
+            // Set layer for dig raycast detection
+            int diggableLayer = LayerMask.NameToLayer("Diggable");
+            if (diggableLayer == -1)
+            {
+                diggableLayer = LayerMask.NameToLayer("Interactable");
+            }
+            if (diggableLayer != -1)
+            {
+                gameObject.layer = diggableLayer;
+            }
+            else
+            {
+                // Stay on Default layer (0) - DiggingSystem uses all layers as fallback
+                Debug.Log("[DigSurface] Using Default layer (no Diggable/Interactable layer defined)");
+            }
+
+            // Apply material/color
+            if (meshRenderer != null)
+            {
+                if (digSurfaceMaterial != null)
+                {
+                    meshRenderer.material = digSurfaceMaterial;
+                }
+                else
+                {
+                    meshRenderer.material.color = surfaceColor;
+                }
+            }
+
+            Debug.Log($"[DigSurface] Initialized at {transform.position}, layer: {gameObject.layer}");
+        }
+
+        private void CreateVisualSurface()
+        {
+            // Check if we already have a valid mesh renderer with a mesh
+            MeshRenderer existingRenderer = GetComponent<MeshRenderer>();
+            MeshFilter existingFilter = GetComponent<MeshFilter>();
+            if (existingRenderer != null && existingFilter != null && existingFilter.sharedMesh != null) return;
+
+            // Create a visible dirt patch with deformable mesh
+            GameObject visual = new GameObject("DigSurfaceVisual");
+            visual.transform.SetParent(transform);
+            visual.transform.localPosition = Vector3.zero;
+            visual.transform.localRotation = Quaternion.identity;
+            visual.transform.localScale = Vector3.one;
+
+            // Add required components for deformation
+            MeshFilter meshFilter = visual.AddComponent<MeshFilter>();
+            MeshRenderer renderer = visual.AddComponent<MeshRenderer>();
+
+            // Add the deformer component (it will create its own subdivided mesh)
+            DigSurfaceDeformer deformer = visual.AddComponent<DigSurfaceDeformer>();
+
+            // Add a MeshCollider for physics (optional - deformer will update it)
+            // Set as trigger so player can pass through the dig surface
+            MeshCollider meshCollider = visual.AddComponent<MeshCollider>();
+            meshCollider.convex = true;  // Required for trigger
+            meshCollider.isTrigger = true;
+
+            // Apply dirt color with URP-compatible shader
+            if (renderer != null)
+            {
+                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+                if (shader == null)
+                {
+                    shader = Shader.Find("Standard");
+                }
+                Material mat = new Material(shader);
+                mat.SetColor("_BaseColor", surfaceColor);
+                mat.color = surfaceColor;
+                mat.SetFloat("_Smoothness", 0.1f); // Matte dirt look
+                renderer.material = mat;
+            }
+
+            // Store reference
+            meshRenderer = renderer;
+
+            Debug.Log("[DigSurface] Created deformable visual surface with DigSurfaceDeformer");
+        }
+
+        /// <summary>
+        /// Creates an invisible solid platform for the player to walk on.
+        /// This platform moves with the dig surface but provides a solid collider.
+        /// </summary>
+        private void CreateWalkingPlatform()
+        {
+            // Check if platform already exists
+            Transform existingPlatform = transform.Find("DigWalkingPlatform");
+            if (existingPlatform != null)
+            {
+                Debug.Log("[DigSurface] Walking platform already exists.");
+                return;
+            }
+
+            // Create invisible walking platform
+            GameObject platform = new GameObject("DigWalkingPlatform");
+            platform.transform.SetParent(transform);
+            platform.transform.localPosition = new Vector3(0, 0.05f, 0); // Slightly above dig surface
+            platform.transform.localRotation = Quaternion.identity;
+            platform.transform.localScale = Vector3.one;
+
+            // Add solid box collider for player to walk on
+            BoxCollider platformCollider = platform.AddComponent<BoxCollider>();
+            platformCollider.size = new Vector3(surfaceSize.x, 0.2f, surfaceSize.z);
+            platformCollider.center = Vector3.zero;
+            platformCollider.isTrigger = false; // SOLID - player can walk on this
+
+            // Set to Default layer so CharacterController collides with it
+            platform.layer = LayerMask.NameToLayer("Default");
+
+            Debug.Log($"[DigSurface] Created solid walking platform: size={platformCollider.size}, pos={platform.transform.position}");
+        }
+
+        private void Start()
+        {
+            // NOTE: Walking platform is now created by DigPlatformSetup as a circular mesh
+            // The old CreateWalkingPlatform() created a box collider which is no longer needed
+            // CreateWalkingPlatform(); // DISABLED - use DigPlatformSetup instead
+
+            if (autoExposeOnStart)
+            {
+                ExposeDigGrid();
+            }
+        }
+
+        /// <summary>
+        /// Called when player digs on this surface - exposes the underground grid
+        /// </summary>
+        public void OnDigged()
+        {
+            ExposeDigGrid();
+
+            if (hideAfterExpose && meshRenderer != null)
+            {
+                // Hide the surface once digging has started
+                meshRenderer.enabled = false;
+            }
+        }
+
+        private void ExposeDigGrid()
+        {
+            if (hasExposed) return;
+
+            // NOTE: Old grid-based system is disabled.
+            // The new shaft-based system uses DigSurfaceDeformer for visual deformation
+            // and DepthManager for tracking depth progress.
+            hasExposed = true;
+            Debug.Log("[DigSurface] Dig surface exposed (using new shaft-based system)");
+        }
+
+        private void OnDrawGizmos()
+        {
+            // Draw surface indicator
+            Gizmos.color = new Color(0.6f, 0.4f, 0.2f, 0.5f);
+            Gizmos.DrawCube(transform.position, new Vector3(transform.localScale.x, 0.05f, transform.localScale.z));
+
+            // Draw down arrow to indicate dig direction
+            Gizmos.color = Color.yellow;
+            Gizmos.DrawLine(transform.position, transform.position + Vector3.down * 2f);
+            Gizmos.DrawLine(transform.position + Vector3.down * 2f, transform.position + Vector3.down * 1.5f + Vector3.left * 0.3f);
+            Gizmos.DrawLine(transform.position + Vector3.down * 2f, transform.position + Vector3.down * 1.5f + Vector3.right * 0.3f);
+        }
+    }
+}

@@ -1,0 +1,76 @@
+using UnityEngine;
+using UnityEditor;
+using UnderTheFloor.Digging;
+
+namespace UnderTheFloor.Editor
+{
+    public static class CleanupDuplicateComponents
+    {
+        [MenuItem("UnderTheFloor/Cleanup/Remove DiggingSystem from Wrong Objects")]
+        public static void RemoveDiggingSystemFromWrongObjects()
+        {
+            int removed = 0;
+
+            // Find all DiggingSystem components in the scene
+            DiggingSystem[] allDiggingSystems = Object.FindObjectsOfType<DiggingSystem>();
+
+            Debug.Log($"[Cleanup] Found {allDiggingSystems.Length} DiggingSystem components in scene");
+
+            foreach (var ds in allDiggingSystems)
+            {
+                // DiggingSystem should only be on the Player object
+                bool isOnPlayer = ds.gameObject.name == "Player" ||
+                                  ds.gameObject.GetComponent<CharacterController>() != null;
+
+                if (!isOnPlayer)
+                {
+                    Debug.Log($"[Cleanup] Removing DiggingSystem from '{ds.gameObject.name}' (wrong object)");
+                    Object.DestroyImmediate(ds);
+                    removed++;
+                }
+                else
+                {
+                    Debug.Log($"[Cleanup] Keeping DiggingSystem on '{ds.gameObject.name}' (correct object)");
+                }
+            }
+
+            if (removed > 0)
+            {
+                Debug.Log($"[Cleanup] Removed {removed} DiggingSystem component(s) from wrong objects. Save the scene!");
+                UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
+            }
+            else
+            {
+                Debug.Log("[Cleanup] No misplaced DiggingSystem components found");
+            }
+        }
+
+        [MenuItem("UnderTheFloor/Cleanup/Find All DiggingSystem Components")]
+        public static void FindAllDiggingSystems()
+        {
+            DiggingSystem[] allDiggingSystems = Object.FindObjectsOfType<DiggingSystem>();
+
+            Debug.Log($"=== Found {allDiggingSystems.Length} DiggingSystem components ===");
+
+            foreach (var ds in allDiggingSystems)
+            {
+                string path = GetGameObjectPath(ds.gameObject);
+                Debug.Log($"  - {path}");
+            }
+        }
+
+        private static string GetGameObjectPath(GameObject obj)
+        {
+            string path = obj.name;
+            Transform parent = obj.transform.parent;
+
+            while (parent != null)
+            {
+                path = parent.name + "/" + path;
+                parent = parent.parent;
+            }
+
+            return path;
+        }
+    }
+}

@@ -1,0 +1,539 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// A unified 3D deformable soil column that fills the shaft volume.
+    /// Supports digging from ANY direction - floor, walls, or ceiling.
+    /// Deformation is applied at the exact raycast hit point in 3D space.
+    /// This replaces the separate floor/wall terrain approach.
+    /// </summary>
+    [RequireComponent(typeof(MeshFilter))]
+    [RequireComponent(typeof(MeshRenderer))]
+    [RequireComponent(typeof(MeshCollider))]
+    public class UnifiedSoilTerrain : MonoBehaviour, IDiggable
+    {
+        [Header("Soil Column Dimensions")]
+        [SerializeField] private float radius = 5f;         // Radius of the cylindrical shaft
+        [SerializeField] private float depth = 50f;         // Total depth of the shaft
+        [SerializeField] private int radialSegments = 24;   // Segments around the circumference
+        [SerializeField] private int verticalSegments = 64; // Segments along the depth
+        [SerializeField] private int floorSegments = 12;    // Radial segments on floor disc
+
+        [Header("Dig Settings")]
+        [SerializeField] private float digRadius = 1.0f;       // Radius of each dig crater
+        [SerializeField] private float digDepthPerHit = 0.3f;  // How much each dig pushes in
+        [SerializeField] private float maxDeformation = 3f;     // Max deformation at any point
+        [SerializeField] private float falloffSoftness = 0.4f;  // Softness of crater edges
+
+        [Header("Visual")]
+        [SerializeField] private Color soilColor = new Color(0.45f, 0.32f, 0.18f, 1f);
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        // Components
+        private MeshFilter _meshFilter;
+        private MeshRenderer _meshRenderer;
+        private MeshCollider _meshCollider;
+        private Mesh _mesh;
+
+        // Mesh data
+        private Vector3[] _originalVertices;
+        private Vector3[] _vertices;
+        private Vector3[] _normals;
+        private Vector2[] _uvs;
+        private int[] _triangles;
+
+        // Deformation tracking - stores how far each vertex has been pushed from original position
+        private float[] _deformationAmount;
+
+        // State
+        private bool _isInitialized = false;
+        private int _totalDigs = 0;
+        private float _lowestDeformedY = 0f; // Track deepest point for depth reporting
+
+        // Singleton for easy access
+        public static UnifiedSoilTerrain Instance { get; private set; }
+
+        // IDiggable implementation
+        public bool IsInitialized => _isInitialized;
+        public DiggableType DiggableType => DiggableType.Floor; // Unified soil acts as floor for depth
+
+        // Public properties
+        public float Radius => radius;
+        public float Depth => depth;
+        public float DigRadius => digRadius;
+        public float LowestDeformedY => _lowestDeformedY;
+
+        private void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                Debug.LogWarning($"[UnifiedSoilTerrain] Duplicate found on {gameObject.name}, destroying.");
+                Destroy(this);
+                return;
+            }
+            Instance = this;
+
+            _meshFilter = GetComponent<MeshFilter>();
+            _meshRenderer = GetComponent<MeshRenderer>();
+            _meshCollider = GetComponent<MeshCollider>();
+        }
+
+        private void Start()
+        {
+            Initialize();
+        }
+
+        /// <summary>
+        /// Initialize the soil mesh.
+        /// </summary>
+        [ContextMenu("Initialize Soil")]
+        public void Initialize()
+        {
+            if (_isInitialized)
+            {
+                Debug.Log("[UnifiedSoilTerrain] Already initialized.");
+                return;
+            }
+
+            GenerateCylindricalMesh();
+            SetupMaterial();
+            UpdateCollider();
+
+            _isInitialized = true;
+            _lowestDeformedY = transform.position.y;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[UnifiedSoilTerrain] === INITIALIZED ===");
+                Debug.Log($"  Radius: {radius}, Depth: {depth}");
+                Debug.Log($"  Segments: radial={radialSegments}, vertical={verticalSegments}");
+                Debug.Log($"  Total vertices: {_vertices.Length}");
+                Debug.Log($"  Dig radius: {digRadius}, depth per hit: {digDepthPerHit}");
+                Debug.Log($"  Position: {transform.position}");
+            }
+        }
+
+        /// <summary>
+        /// Generate a cylindrical mesh with floor disc, walls, and open bottom.
+        /// The mesh fills the shaft volume and can be deformed from any direction.
+        /// </summary>
+        private void GenerateCylindricalMesh()
+        {
+            _mesh = new Mesh();
+            _mesh.name = "UnifiedSoilMesh";
+
+            // Calculate vertex and triangle counts
+            // Floor disc: center + (floorSegments * radialSegments) + edge ring
+            int floorVertCount = 1 + floorSegments * radialSegments + radialSegments;
+            // Walls: (radialSegments + 1) * (verticalSegments + 1)
+            int wallVertCount = (radialSegments + 1) * (verticalSegments + 1);
+            int totalVerts = floorVertCount + wallVertCount;
+
+            _vertices = new Vector3[totalVerts];
+            _originalVertices = new Vector3[totalVerts];
+            _normals = new Vector3[totalVerts];
+            _uvs = new Vector2[totalVerts];
+            _deformationAmount = new float[totalVerts];
+
+            // Calculate triangle counts
+            int floorTriCount = floorSegments * radialSegments * 6;
+            int wallTriCount = radialSegments * verticalSegments * 6;
+            _triangles = new int[(floorTriCount + wallTriCount)];
+
+            int vertIndex = 0;
+            int triIndex = 0;
+
+            // ============ FLOOR DISC (top surface at Y=0) ============
+            int floorStartVert = vertIndex;
+
+            // Center vertex
+            _vertices[vertIndex] = Vector3.zero;
+            _normals[vertIndex] = Vector3.up;
+            _uvs[vertIndex] = new Vector2(0.5f, 0.5f);
+            vertIndex++;
+
+            // Concentric rings on floor for deformation detail
+            for (int ring = 1; ring <= floorSegments; ring++)
+            {
+                float ringRadius = (float)ring / floorSegments * radius;
+                for (int seg = 0; seg < radialSegments; seg++)
+                {
+                    float angle = (float)seg / radialSegments * Mathf.PI * 2f;
+                    float x = Mathf.Cos(angle) * ringRadius;
+                    float z = Mathf.Sin(angle) * ringRadius;
+
+                    _vertices[vertIndex] = new Vector3(x, 0, z);
+                    _normals[vertIndex] = Vector3.up;
+                    _uvs[vertIndex] = new Vector2(x / radius * 0.5f + 0.5f, z / radius * 0.5f + 0.5f);
+                    vertIndex++;
+                }
+            }
+
+            // Floor triangles - connect rings
+            // Center to first ring
+            for (int seg = 0; seg < radialSegments; seg++)
+            {
+                int next = (seg + 1) % radialSegments;
+                _triangles[triIndex++] = floorStartVert; // center
+                _triangles[triIndex++] = floorStartVert + 1 + seg;
+                _triangles[triIndex++] = floorStartVert + 1 + next;
+            }
+
+            // Connect subsequent rings
+            for (int ring = 1; ring < floorSegments; ring++)
+            {
+                int innerRingStart = floorStartVert + 1 + (ring - 1) * radialSegments;
+                int outerRingStart = floorStartVert + 1 + ring * radialSegments;
+
+                for (int seg = 0; seg < radialSegments; seg++)
+                {
+                    int next = (seg + 1) % radialSegments;
+
+                    // Triangle 1
+                    _triangles[triIndex++] = innerRingStart + seg;
+                    _triangles[triIndex++] = outerRingStart + seg;
+                    _triangles[triIndex++] = outerRingStart + next;
+
+                    // Triangle 2
+                    _triangles[triIndex++] = innerRingStart + seg;
+                    _triangles[triIndex++] = outerRingStart + next;
+                    _triangles[triIndex++] = innerRingStart + next;
+                }
+            }
+
+            // ============ CYLINDRICAL WALLS ============
+            int wallStartVert = vertIndex;
+
+            for (int y = 0; y <= verticalSegments; y++)
+            {
+                float yPos = -(float)y / verticalSegments * depth;
+                float v = (float)y / verticalSegments;
+
+                for (int seg = 0; seg <= radialSegments; seg++)
+                {
+                    float angle = (float)seg / radialSegments * Mathf.PI * 2f;
+                    float x = Mathf.Cos(angle) * radius;
+                    float z = Mathf.Sin(angle) * radius;
+
+                    _vertices[vertIndex] = new Vector3(x, yPos, z);
+                    // Normal points inward (toward center) for interior walls
+                    _normals[vertIndex] = new Vector3(-Mathf.Cos(angle), 0, -Mathf.Sin(angle));
+                    _uvs[vertIndex] = new Vector2((float)seg / radialSegments, v);
+                    vertIndex++;
+                }
+            }
+
+            // Wall triangles
+            for (int y = 0; y < verticalSegments; y++)
+            {
+                for (int seg = 0; seg < radialSegments; seg++)
+                {
+                    int current = wallStartVert + y * (radialSegments + 1) + seg;
+                    int next = current + 1;
+                    int below = current + (radialSegments + 1);
+                    int belowNext = below + 1;
+
+                    // Triangle 1 (winding for inward-facing normals)
+                    _triangles[triIndex++] = current;
+                    _triangles[triIndex++] = below;
+                    _triangles[triIndex++] = next;
+
+                    // Triangle 2
+                    _triangles[triIndex++] = next;
+                    _triangles[triIndex++] = below;
+                    _triangles[triIndex++] = belowNext;
+                }
+            }
+
+            // Copy to original vertices for deformation reference
+            System.Array.Copy(_vertices, _originalVertices, _vertices.Length);
+
+            // Apply to mesh
+            _mesh.vertices = _vertices;
+            _mesh.normals = _normals;
+            _mesh.uv = _uvs;
+            _mesh.triangles = _triangles;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+
+            _meshFilter.mesh = _mesh;
+        }
+
+        /// <summary>
+        /// Setup the material for the soil.
+        /// </summary>
+        private void SetupMaterial()
+        {
+            if (_meshRenderer.sharedMaterial == null)
+            {
+                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+                if (shader == null) shader = Shader.Find("Standard");
+
+                Material mat = new Material(shader);
+                mat.color = soilColor;
+                mat.SetColor("_BaseColor", soilColor);
+                mat.SetFloat("_Smoothness", 0.1f);
+                // Enable double-sided rendering for interior visibility
+                mat.SetFloat("_Cull", 0); // Cull Off
+                _meshRenderer.material = mat;
+            }
+        }
+
+        /// <summary>
+        /// Apply a dig at the specified world position.
+        /// Creates a spherical crater at the exact hit point in 3D.
+        /// </summary>
+        public float ApplyDig(Vector3 worldHitPoint, float strength = 1f)
+        {
+            if (!_isInitialized)
+            {
+                Debug.LogWarning("[UnifiedSoilTerrain] Not initialized!");
+                return 0f;
+            }
+
+            // Convert world point to local coordinates
+            Vector3 localHit = transform.InverseTransformPoint(worldHitPoint);
+
+            Debug.Log($"[UnifiedSoilTerrain] ========== ApplyDig ==========");
+            Debug.Log($"[UnifiedSoilTerrain] World hit point: {worldHitPoint}");
+            Debug.Log($"[UnifiedSoilTerrain] Local hit point: {localHit}");
+            Debug.Log($"[UnifiedSoilTerrain] Soil position: {transform.position}");
+            Debug.Log($"[UnifiedSoilTerrain] Dig radius: {digRadius}, depth per hit: {digDepthPerHit}");
+
+            float actualDigDepth = digDepthPerHit * strength;
+            int modifiedCount = 0;
+
+            // Track closest vertex for debugging
+            int closestVertexIndex = -1;
+            float closestDistance = float.MaxValue;
+            Vector3 closestVertexWorldPos = Vector3.zero;
+
+            // Deform all vertices within the dig radius (3D spherical check)
+            for (int i = 0; i < _vertices.Length; i++)
+            {
+                Vector3 originalPos = _originalVertices[i];
+
+                // Calculate 3D distance from hit point to original vertex position
+                float distance = Vector3.Distance(localHit, originalPos);
+
+                // Track closest vertex
+                if (distance < closestDistance)
+                {
+                    closestDistance = distance;
+                    closestVertexIndex = i;
+                    closestVertexWorldPos = transform.TransformPoint(originalPos);
+                }
+
+                // Skip if outside dig radius
+                if (distance > digRadius)
+                    continue;
+
+                // Calculate falloff (spherical crater shape)
+                float falloff = CalculateFalloff(distance, digRadius);
+
+                // Calculate deformation direction - push vertex away from hit point
+                // This creates a crater that pushes into the surface
+                Vector3 pushDirection = (originalPos - localHit).normalized;
+
+                // For floor vertices (Y near 0), push down primarily
+                // For wall vertices, push inward (away from center)
+                if (Mathf.Abs(originalPos.y) < 0.1f)
+                {
+                    // Floor - push down
+                    pushDirection = Vector3.down;
+                }
+                else
+                {
+                    // Wall - push toward center (inward)
+                    Vector3 toCenter = new Vector3(-originalPos.x, 0, -originalPos.z).normalized;
+                    pushDirection = toCenter;
+                }
+
+                // Calculate new deformation amount
+                float addedDeformation = actualDigDepth * falloff;
+                float totalDeformation = _deformationAmount[i] + addedDeformation;
+                totalDeformation = Mathf.Min(totalDeformation, maxDeformation);
+
+                if (totalDeformation > _deformationAmount[i])
+                {
+                    _deformationAmount[i] = totalDeformation;
+
+                    // Apply deformation to vertex
+                    _vertices[i] = _originalVertices[i] + pushDirection * totalDeformation;
+                    modifiedCount++;
+
+                    // Track lowest point for depth reporting
+                    float worldY = transform.TransformPoint(_vertices[i]).y;
+                    if (worldY < _lowestDeformedY)
+                    {
+                        _lowestDeformedY = worldY;
+                    }
+                }
+            }
+
+            _totalDigs++;
+
+            // Update mesh
+            _mesh.vertices = _vertices;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+
+            // Update collider
+            UpdateCollider();
+
+            // Calculate depth as distance from original top surface to lowest point
+            float currentDepth = transform.position.y - _lowestDeformedY;
+
+            // Detailed deformation logging
+            Debug.Log($"[UnifiedSoilTerrain] --- Deformation Result ---");
+            Debug.Log($"[UnifiedSoilTerrain] Modified {modifiedCount} vertices");
+            Debug.Log($"[UnifiedSoilTerrain] Closest vertex index: {closestVertexIndex}");
+            Debug.Log($"[UnifiedSoilTerrain] Closest vertex world pos: {closestVertexWorldPos}");
+            Debug.Log($"[UnifiedSoilTerrain] Distance from hit to closest vertex: {closestDistance:F3}");
+
+            if (modifiedCount > 0)
+            {
+                Debug.Log($"[UnifiedSoilTerrain] SUCCESS: Local deformation applied!");
+                Debug.Log($"[UnifiedSoilTerrain] Current depth: {currentDepth:F2}m, lowest Y: {_lowestDeformedY:F2}");
+            }
+            else
+            {
+                Debug.LogWarning($"[UnifiedSoilTerrain] WARNING: No vertices modified! Check if hit point is within mesh bounds.");
+                Debug.LogWarning($"[UnifiedSoilTerrain] Hit local Y={localHit.y:F2}, closest vertex distance={closestDistance:F2}, digRadius={digRadius}");
+            }
+
+            Debug.Log($"[UnifiedSoilTerrain] Total digs: {_totalDigs}");
+            Debug.Log($"[UnifiedSoilTerrain] ==============================");
+
+            return currentDepth;
+        }
+
+        /// <summary>
+        /// Calculate smooth falloff for crater shape.
+        /// </summary>
+        private float CalculateFalloff(float distance, float radius)
+        {
+            float innerRadius = radius * (1f - falloffSoftness);
+
+            if (distance <= innerRadius)
+            {
+                return 1f;
+            }
+            else if (distance < radius)
+            {
+                float t = (distance - innerRadius) / (radius - innerRadius);
+                t = t * t * (3f - 2f * t); // smoothstep
+                return 1f - t;
+            }
+            else
+            {
+                return 0f;
+            }
+        }
+
+        /// <summary>
+        /// Update the mesh collider.
+        /// </summary>
+        public void UpdateCollider()
+        {
+            if (_meshCollider == null) return;
+
+            _meshCollider.sharedMesh = null;
+            _meshCollider.sharedMesh = _mesh;
+        }
+
+        /// <summary>
+        /// Get the current depth (distance from top to lowest deformed point).
+        /// </summary>
+        public float GetCurrentDepth()
+        {
+            return transform.position.y - _lowestDeformedY;
+        }
+
+        /// <summary>
+        /// Reset the terrain to its original state.
+        /// </summary>
+        [ContextMenu("Reset Terrain")]
+        public void ResetTerrain()
+        {
+            if (!_isInitialized) return;
+
+            System.Array.Copy(_originalVertices, _vertices, _vertices.Length);
+            System.Array.Clear(_deformationAmount, 0, _deformationAmount.Length);
+
+            _mesh.vertices = _vertices;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+            UpdateCollider();
+
+            _totalDigs = 0;
+            _lowestDeformedY = transform.position.y;
+
+            Debug.Log("[UnifiedSoilTerrain] Terrain reset to original state.");
+        }
+
+        /// <summary>
+        /// Set dimensions and reinitialize.
+        /// </summary>
+        public void SetDimensions(float newRadius, float newDepth)
+        {
+            radius = newRadius;
+            depth = newDepth;
+            _isInitialized = false;
+            Initialize();
+        }
+
+        private void OnDestroy()
+        {
+            if (Instance == this)
+            {
+                Instance = null;
+            }
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            Vector3 center = transform.position;
+
+            // Draw top circle
+            Gizmos.color = Color.green;
+            DrawGizmoCircle(center, radius, 32);
+
+            // Draw bottom circle
+            Gizmos.color = Color.cyan;
+            DrawGizmoCircle(center + Vector3.down * depth, radius, 32);
+
+            // Draw vertical lines
+            Gizmos.color = Color.yellow;
+            for (int i = 0; i < 8; i++)
+            {
+                float angle = i * 45f * Mathf.Deg2Rad;
+                Vector3 top = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Vector3 bottom = top + Vector3.down * depth;
+                Gizmos.DrawLine(top, bottom);
+            }
+
+            // Draw dig radius preview at center
+            Gizmos.color = Color.red;
+            Gizmos.DrawWireSphere(center, digRadius);
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float r, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(r, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * r, 0, Mathf.Sin(angle) * r);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

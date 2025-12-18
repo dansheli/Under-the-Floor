@@ -1,0 +1,156 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// DEPRECATED - Use DepthVerticalMover instead for more complete functionality.
+    /// Simple script that moves the player (or a parent object) downward as digging depth increases.
+    /// This creates the feeling of going underground without complex tunnel systems.
+    ///
+    /// Attach to the Player or a parent GameObject above the CharacterController.
+    /// </summary>
+    public class SimpleDepthFollower : MonoBehaviour
+    {
+        [Header("System Control")]
+        [Tooltip("DEPRECATED: Use DepthVerticalMover instead. This script is disabled by default.")]
+        [SerializeField] private bool disableThisScript = true;
+
+        [Header("Movement Settings")]
+        [Tooltip("How far down the player can go at maximum depth.")]
+        [SerializeField] private float maxVerticalOffset = -10f;
+
+        [Tooltip("How quickly the player moves to the target Y position.")]
+        [SerializeField] private float smoothSpeed = 2f;
+
+        [Header("Optional Reference")]
+        [Tooltip("Optional reference point for depth origin. If null, uses this transform's starting position.")]
+        [SerializeField] private Transform depthOrigin;
+
+        [Header("Debug")]
+        [SerializeField] private bool logMovement = false;
+
+        private float startY;
+        private float targetY;
+        private float currentNormalizedDepth = 0f;
+        private bool isInitialized = false;
+
+        private void Awake()
+        {
+            if (disableThisScript)
+            {
+                Debug.Log("[SimpleDepthFollower] DEPRECATED - Script disabled. Use DepthVerticalMover instead.");
+                return;
+            }
+
+            // Store starting Y position
+            startY = transform.position.y;
+            targetY = startY;
+            isInitialized = true;
+
+            Debug.Log($"[SimpleDepthFollower] Initialized on '{gameObject.name}'. Start Y: {startY}, Max offset: {maxVerticalOffset}");
+        }
+
+        private void OnEnable()
+        {
+            if (disableThisScript) return;
+
+            DepthManager.OnDepthNormalizedChanged += HandleDepthChanged;
+            Debug.Log("[SimpleDepthFollower] Subscribed to OnDepthNormalizedChanged");
+        }
+
+        private void OnDisable()
+        {
+            DepthManager.OnDepthNormalizedChanged -= HandleDepthChanged;
+            Debug.Log("[SimpleDepthFollower] Unsubscribed from OnDepthNormalizedChanged");
+        }
+
+        private void Start()
+        {
+            // Initialize with current depth if DepthManager exists
+            if (DepthManager.Instance != null)
+            {
+                float normalized = Mathf.Clamp01(DepthManager.Instance.CurrentDepth / 20f);
+                HandleDepthChanged(normalized);
+            }
+        }
+
+        private void Update()
+        {
+            if (!isInitialized) return;
+
+            // Smoothly move toward target Y
+            Vector3 pos = transform.position;
+            float newY = Mathf.Lerp(pos.y, targetY, Time.deltaTime * smoothSpeed);
+
+            // Only update if there's a meaningful difference
+            if (Mathf.Abs(newY - pos.y) > 0.001f)
+            {
+                transform.position = new Vector3(pos.x, newY, pos.z);
+
+                if (logMovement)
+                {
+                    Debug.Log($"[SimpleDepthFollower] Moving: current={pos.y:F2}, target={targetY:F2}, new={newY:F2}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Handle depth change events from DepthManager.
+        /// </summary>
+        private void HandleDepthChanged(float progress01)
+        {
+            currentNormalizedDepth = progress01;
+            targetY = startY + (maxVerticalOffset * progress01);
+
+            if (logMovement)
+            {
+                Debug.Log($"[SimpleDepthFollower] Depth changed: progress={progress01:F3}, targetY={targetY:F2}");
+            }
+        }
+
+        /// <summary>
+        /// Reset to starting position.
+        /// </summary>
+        public void ResetPosition()
+        {
+            targetY = startY;
+            transform.position = new Vector3(transform.position.x, startY, transform.position.z);
+            currentNormalizedDepth = 0f;
+
+            Debug.Log("[SimpleDepthFollower] Reset to starting position");
+        }
+
+        /// <summary>
+        /// Get the current normalized depth value.
+        /// </summary>
+        public float GetCurrentDepth()
+        {
+            return currentNormalizedDepth;
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw start and end positions
+            Vector3 startPos = Application.isPlaying ? new Vector3(transform.position.x, startY, transform.position.z) : transform.position;
+            Vector3 endPos = startPos + new Vector3(0, maxVerticalOffset, 0);
+
+            Gizmos.color = Color.green;
+            Gizmos.DrawWireSphere(startPos, 0.3f);
+
+            Gizmos.color = Color.red;
+            Gizmos.DrawWireSphere(endPos, 0.3f);
+
+            Gizmos.color = Color.yellow;
+            Gizmos.DrawLine(startPos, endPos);
+
+            // Draw current target
+            if (Application.isPlaying)
+            {
+                Gizmos.color = Color.cyan;
+                Vector3 targetPos = new Vector3(transform.position.x, targetY, transform.position.z);
+                Gizmos.DrawWireSphere(targetPos, 0.2f);
+            }
+        }
+    }
+}

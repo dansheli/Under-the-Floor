@@ -1,0 +1,38 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "mcp__unityMCP__add_package",
+      "mcp__unityMCP__update_gameobject",
+      "mcp__unityMCP__execute_menu_item",
+      "mcp__unityMCP__recompile_scripts",
+      "mcp__unityMCP__create_scene",
+      "mcp__unityMCP__get_console_logs",
+      "mcp__unityMCP__load_scene",
+      "mcp__unityMCP__update_component",
+      "mcp__unityMCP__select_gameobject",
+      "mcp__unityMCP__run_tests",
+      "mcp__unityMCP__add_asset_to_scene",
+      "mcp__unityMCP__send_console_log",
+      "Bash(cat:*)",
+      "Bash(find:*)",
+      "Bash(mkdir:*)",
+      "Bash(grep:*)",
+      "Bash(git init:*)",
+      "Bash(git add:*)",
+      "Bash(git commit -m \"$(cat <<''EOF''\nBackup before chunked voxel refactor\n\nCurrent state:\n- Voxel-based terrain with Marching Cubes\n- Single mesh for entire underground terrain\n- Debounced mesh regeneration (sync/async options)\n- Robot spiral digging pattern implemented\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>\nEOF\n)\")",
+      "Bash(git config:*)",
+      "Bash(git branch:*)",
+      "Bash(git checkout:*)",
+      "Bash(git remote add:*)",
+      "Bash(git push:*)",
+      "Bash(gh auth:*)",
+      "Bash(git remote set-url:*)",
+      "Bash(dir:*)",
+      "Bash(findstr:*)",
+      "Bash(du:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

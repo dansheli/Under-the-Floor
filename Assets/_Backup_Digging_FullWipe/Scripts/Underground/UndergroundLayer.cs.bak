@@ -1,0 +1,86 @@
+using UnityEngine;
+using System.Collections.Generic;
+
+namespace UnderTheFloor.Underground
+{
+    [CreateAssetMenu(fileName = "New Underground Layer", menuName = "Under The Floor/Underground Layer")]
+    public class UndergroundLayer : ScriptableObject
+    {
+        [Header("Layer Info")]
+        public string layerName = "New Layer";
+        public int layerIndex = 1;
+
+        [Header("Depth Range")]
+        public float depthRangeMin = 0f;
+        public float depthRangeMax = 10f;
+
+        [Header("Visual Settings")]
+        public Color ambientColor = Color.white;
+        public Color fogColor = new Color(0.2f, 0.15f, 0.1f);
+        public float fogDensity = 0.02f;
+        public float lightIntensity = 1f;
+
+        [Header("Resources")]
+        public List<LayerResourceChance> resourceChances = new List<LayerResourceChance>();
+
+        [Header("Audio")]
+        public AudioClip ambientSound;
+        public float ambientVolume = 0.5f;
+
+        [Header("Story")]
+        public List<string> storyTriggerIds = new List<string>();
+        public bool hasSpecialEvent = false;
+        public string specialEventId;
+
+        [Header("Tile Appearance")]
+        public Material tileMaterial;
+        public Color tileColorTint = Color.white;
+
+        /// <summary>
+        /// Check if a depth falls within this layer's range.
+        /// </summary>
+        public bool ContainsDepth(float depth)
+        {
+            return depth >= depthRangeMin && depth < depthRangeMax;
+        }
+
+        /// <summary>
+        /// Get a random resource based on this layer's resource chances.
+        /// </summary>
+        public ResourceType GetRandomResource()
+        {
+            if (resourceChances == null || resourceChances.Count == 0)
+                return ResourceType.Dirt;
+
+            float totalChance = 0f;
+            foreach (var resource in resourceChances)
+            {
+                totalChance += resource.spawnChance;
+            }
+
+            float roll = Random.Range(0f, totalChance);
+            float currentChance = 0f;
+
+            foreach (var resource in resourceChances)
+            {
+                currentChance += resource.spawnChance;
+                if (roll <= currentChance)
+                {
+                    return resource.resourceType;
+                }
+            }
+
+            return ResourceType.Dirt;
+        }
+    }
+
+    [System.Serializable]
+    public class LayerResourceChance
+    {
+        public ResourceType resourceType;
+        [Range(0f, 1f)]
+        public float spawnChance = 0.1f;
+        public int minAmount = 1;
+        public int maxAmount = 3;
+    }
+}

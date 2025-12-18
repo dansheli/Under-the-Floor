@@ -1,0 +1,424 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// A deformable wall mesh for side-digging into shaft walls.
+    /// Creates a rectangular grid of vertices that can be deformed inward at hit points.
+    /// This is for VERTICAL walls (like shaft sides), not horizontal floors.
+    /// </summary>
+    [RequireComponent(typeof(MeshFilter))]
+    [RequireComponent(typeof(MeshRenderer))]
+    [RequireComponent(typeof(MeshCollider))]
+    public class WallDeformableTerrain : MonoBehaviour, IDiggable
+    {
+        [Header("Wall Size")]
+        [SerializeField] private float wallWidth = 4f;   // Horizontal span
+        [SerializeField] private float wallHeight = 50f; // Vertical span
+
+        [Header("Grid Resolution")]
+        [SerializeField] private int resolutionX = 32;  // Horizontal cells
+        [SerializeField] private int resolutionY = 128; // Vertical cells
+
+        [Header("Dig Settings")]
+        [SerializeField] private float digRadius = 0.8f;
+        [SerializeField] private float digDepthPerHit = 0.15f; // How deep each dig goes INTO the wall
+        [SerializeField] private float maxDigDepth = 2f;       // Max tunnel depth
+        [SerializeField] private float falloffSoftness = 0.4f;
+
+        [Header("Visual")]
+        [SerializeField] private Color wallColor = new Color(0.3f, 0.22f, 0.15f, 1f);
+
+        // Components
+        private MeshFilter _meshFilter;
+        private MeshRenderer _meshRenderer;
+        private MeshCollider _meshCollider;
+        private Mesh _mesh;
+
+        // Deformation data - stores how far each vertex has been pushed inward
+        private float[,] _depthMap; // depth at each grid point (how far into wall)
+        private Vector3[] _vertices;
+        private Vector3[] _normals;
+        private Vector2[] _uvs;
+        private int[] _triangles;
+
+        // The wall's inward direction (direction digs push into)
+        private Vector3 _inwardDirection = Vector3.back;
+
+        // State
+        private bool _isInitialized = false;
+        private bool _dimensionsSet = false; // Track if dimensions were set externally
+        private int _totalDigs = 0;
+
+        // IDiggable implementation
+        public bool IsInitialized => _isInitialized;
+        public DiggableType DiggableType => DiggableType.Wall;
+
+        private void Awake()
+        {
+            _meshFilter = GetComponent<MeshFilter>();
+            _meshRenderer = GetComponent<MeshRenderer>();
+            _meshCollider = GetComponent<MeshCollider>();
+        }
+
+        private void Start()
+        {
+            // Only auto-initialize if dimensions were NOT set externally
+            // (i.e., this component was placed in Editor, not added dynamically)
+            if (!_dimensionsSet)
+            {
+                Initialize();
+            }
+        }
+
+        /// <summary>
+        /// Set wall dimensions and initialize.
+        /// Called by DigShaftGenerator when creating walls dynamically.
+        /// </summary>
+        public void SetDimensions(float width, float height)
+        {
+            if (_isInitialized)
+            {
+                Debug.LogWarning($"[WallDeformableTerrain] Cannot change dimensions after initialization!");
+                return;
+            }
+            wallWidth = width;
+            wallHeight = height;
+            _dimensionsSet = true;
+            Debug.Log($"[WallDeformableTerrain] {gameObject.name} dimensions set: {width}x{height}");
+
+            // Initialize immediately after dimensions are set
+            Initialize();
+        }
+
+        /// <summary>
+        /// Initialize the wall mesh and depth map.
+        /// </summary>
+        [ContextMenu("Initialize Wall")]
+        public void Initialize()
+        {
+            if (_isInitialized)
+            {
+                Debug.Log($"[WallDeformableTerrain] {gameObject.name} already initialized.");
+                return;
+            }
+
+            // Determine inward direction based on wall orientation
+            // The wall's local Z- direction is "into" the wall
+            _inwardDirection = -transform.forward;
+
+            // Create depth map (all zeros = flat wall)
+            _depthMap = new float[resolutionX + 1, resolutionY + 1];
+
+            // Generate mesh
+            GenerateMesh();
+
+            // Setup material
+            SetupMaterial();
+
+            // Update collider
+            UpdateCollider();
+
+            _isInitialized = true;
+
+            Debug.Log($"[WallDeformableTerrain] === INITIALIZED on {gameObject.name} ===");
+            Debug.Log($"  Size: {wallWidth}x{wallHeight}");
+            Debug.Log($"  Resolution: {resolutionX}x{resolutionY}");
+            Debug.Log($"  Dig radius: {digRadius}, Depth per hit: {digDepthPerHit}");
+            Debug.Log($"  Position: {transform.position}, Forward: {transform.forward}");
+        }
+
+        /// <summary>
+        /// Generate the wall mesh as a vertical quad grid.
+        /// Local coordinates: X = horizontal, Y = vertical (DOWNWARD from 0), Z = depth (0 = surface)
+        /// Wall extends from Y=0 DOWN to Y=-wallHeight (for shaft walls that go underground)
+        /// </summary>
+        private void GenerateMesh()
+        {
+            _mesh = new Mesh();
+            _mesh.name = $"WallDeformableMesh_{gameObject.name}";
+
+            int vertCountX = resolutionX + 1;
+            int vertCountY = resolutionY + 1;
+            int totalVerts = vertCountX * vertCountY;
+
+            _vertices = new Vector3[totalVerts];
+            _normals = new Vector3[totalVerts];
+            _uvs = new Vector2[totalVerts];
+            _triangles = new int[resolutionX * resolutionY * 6];
+
+            float halfWidth = wallWidth / 2f;
+            float cellWidth = wallWidth / resolutionX;
+            float cellHeight = wallHeight / resolutionY;
+
+            // Generate vertices - wall starts at Y=0 and goes DOWN to -wallHeight
+            int vertIndex = 0;
+            for (int y = 0; y <= resolutionY; y++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    float xPos = -halfWidth + x * cellWidth;
+                    float yPos = -y * cellHeight; // NEGATIVE: wall goes downward from 0
+                    float zPos = _depthMap[x, y]; // Z = dig depth (starts at 0)
+
+                    _vertices[vertIndex] = new Vector3(xPos, yPos, zPos);
+                    _uvs[vertIndex] = new Vector2((float)x / resolutionX, (float)y / resolutionY);
+                    _normals[vertIndex] = Vector3.back; // Wall faces -Z in local space
+                    vertIndex++;
+                }
+            }
+
+            // Generate triangles (facing -Z direction, but flipped for downward wall)
+            int triIndex = 0;
+            for (int y = 0; y < resolutionY; y++)
+            {
+                for (int x = 0; x < resolutionX; x++)
+                {
+                    int bottomLeft = y * vertCountX + x;
+                    int bottomRight = bottomLeft + 1;
+                    int topLeft = bottomLeft + vertCountX;
+                    int topRight = topLeft + 1;
+
+                    // Triangle 1 (facing -Z, winding for downward wall)
+                    _triangles[triIndex++] = bottomLeft;
+                    _triangles[triIndex++] = topLeft;
+                    _triangles[triIndex++] = topRight;
+
+                    // Triangle 2
+                    _triangles[triIndex++] = bottomLeft;
+                    _triangles[triIndex++] = topRight;
+                    _triangles[triIndex++] = bottomRight;
+                }
+            }
+
+            _mesh.vertices = _vertices;
+            _mesh.normals = _normals;
+            _mesh.uv = _uvs;
+            _mesh.triangles = _triangles;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+
+            _meshFilter.mesh = _mesh;
+        }
+
+        /// <summary>
+        /// Setup the material for the wall.
+        /// </summary>
+        private void SetupMaterial()
+        {
+            if (_meshRenderer.sharedMaterial == null)
+            {
+                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+                if (shader == null) shader = Shader.Find("Standard");
+
+                Material mat = new Material(shader);
+                mat.color = wallColor;
+                mat.SetColor("_BaseColor", wallColor);
+                mat.SetFloat("_Smoothness", 0.1f);
+                _meshRenderer.material = mat;
+            }
+        }
+
+        /// <summary>
+        /// Apply a dig at the specified world position.
+        /// Creates a crater/tunnel into the wall at that point.
+        /// Returns 0 (walls don't affect depth tracking).
+        /// </summary>
+        public float ApplyDig(Vector3 worldHitPoint, float strength = 1f)
+        {
+            if (!_isInitialized)
+            {
+                Debug.LogWarning($"[WallDeformableTerrain] {gameObject.name} not initialized!");
+                return 0f;
+            }
+
+            // Convert world point to local coordinates
+            Vector3 localHit = transform.InverseTransformPoint(worldHitPoint);
+
+            Debug.Log($"[WallDeformableTerrain] ApplyDig on {gameObject.name}");
+            Debug.Log($"  World hit: {worldHitPoint}");
+            Debug.Log($"  Wall pos: {transform.position}");
+            Debug.Log($"  Local hit: {localHit}");
+
+            // Convert to grid coordinates
+            // X is horizontal position along wall, Y is depth into shaft (localHit.y is negative)
+            float halfWidth = wallWidth / 2f;
+            float cellWidth = wallWidth / resolutionX;
+            float cellHeight = wallHeight / resolutionY;
+
+            float gridXFloat = (localHit.x + halfWidth) / cellWidth;
+            // Wall goes from Y=0 (top) to Y=-wallHeight (bottom)
+            // So grid Y index 0 is at local Y=0, index resolutionY is at local Y=-wallHeight
+            float gridYFloat = -localHit.y / cellHeight; // Negate because Y is negative
+
+            int centerX = Mathf.RoundToInt(gridXFloat);
+            int centerY = Mathf.RoundToInt(gridYFloat);
+
+            // Clamp to valid range
+            centerX = Mathf.Clamp(centerX, 0, resolutionX);
+            centerY = Mathf.Clamp(centerY, 0, resolutionY);
+
+            Debug.Log($"  Grid index: ({centerX}, {centerY}) of ({resolutionX}, {resolutionY})");
+
+            // Calculate radius in grid cells
+            float radiusInCellsX = digRadius / cellWidth;
+            float radiusInCellsY = digRadius / cellHeight;
+            int cellRadiusX = Mathf.CeilToInt(radiusInCellsX) + 1;
+            int cellRadiusY = Mathf.CeilToInt(radiusInCellsY) + 1;
+
+            int modifiedCount = 0;
+            float actualDigDepth = digDepthPerHit * strength;
+
+            // Apply deformation to vertices in radius
+            for (int y = centerY - cellRadiusY; y <= centerY + cellRadiusY; y++)
+            {
+                for (int x = centerX - cellRadiusX; x <= centerX + cellRadiusX; x++)
+                {
+                    // Bounds check
+                    if (x < 0 || x > resolutionX || y < 0 || y > resolutionY)
+                        continue;
+
+                    // Calculate distance from hit point in local units
+                    // Grid Y maps to negative local Y (wall goes downward)
+                    float localX = -halfWidth + x * cellWidth;
+                    float localVertY = -y * cellHeight; // Negative because wall goes down
+                    float dx = localX - localHit.x;
+                    float dy = localVertY - localHit.y;
+                    float distance = Mathf.Sqrt(dx * dx + dy * dy);
+
+                    // Skip if outside dig radius
+                    if (distance > digRadius)
+                        continue;
+
+                    // Calculate falloff (smooth crater shape)
+                    float falloff = CalculateFalloff(distance, digRadius);
+
+                    // Apply depth change (positive Z = into the wall)
+                    float depthChange = actualDigDepth * falloff;
+
+                    // Update depth map
+                    float newDepth = _depthMap[x, y] + depthChange;
+                    newDepth = Mathf.Min(newDepth, maxDigDepth);
+
+                    if (Mathf.Abs(_depthMap[x, y] - newDepth) > 0.001f)
+                    {
+                        _depthMap[x, y] = newDepth;
+                        modifiedCount++;
+                    }
+                }
+            }
+
+            _totalDigs++;
+
+            // Update mesh from depth map
+            UpdateMeshFromDepthMap();
+
+            // Update collider
+            UpdateCollider();
+
+            Debug.Log($"  Modified: {modifiedCount} vertices, total digs: {_totalDigs}");
+
+            // Walls don't affect global depth
+            return 0f;
+        }
+
+        /// <summary>
+        /// Calculate smooth falloff for crater shape.
+        /// </summary>
+        private float CalculateFalloff(float distance, float radius)
+        {
+            float innerRadius = radius * (1f - falloffSoftness);
+
+            if (distance <= innerRadius)
+            {
+                return 1f;
+            }
+            else if (distance < radius)
+            {
+                float t = (distance - innerRadius) / (radius - innerRadius);
+                t = t * t * (3f - 2f * t); // smoothstep
+                return 1f - t;
+            }
+            else
+            {
+                return 0f;
+            }
+        }
+
+        /// <summary>
+        /// Update mesh vertices from depth map.
+        /// </summary>
+        private void UpdateMeshFromDepthMap()
+        {
+            float halfWidth = wallWidth / 2f;
+            float cellWidth = wallWidth / resolutionX;
+            float cellHeight = wallHeight / resolutionY;
+
+            int vertIndex = 0;
+            for (int y = 0; y <= resolutionY; y++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    float xPos = -halfWidth + x * cellWidth;
+                    float yPos = -y * cellHeight; // NEGATIVE: wall goes downward
+                    float zPos = _depthMap[x, y]; // Depth into wall (positive = inward)
+
+                    _vertices[vertIndex] = new Vector3(xPos, yPos, zPos);
+                    vertIndex++;
+                }
+            }
+
+            _mesh.vertices = _vertices;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+        }
+
+        /// <summary>
+        /// Update the mesh collider to match the deformed mesh.
+        /// </summary>
+        public void UpdateCollider()
+        {
+            if (_meshCollider == null) return;
+
+            _meshCollider.sharedMesh = null;
+            _meshCollider.sharedMesh = _mesh;
+        }
+
+        /// <summary>
+        /// Reset wall to flat.
+        /// </summary>
+        [ContextMenu("Reset Wall")]
+        public void ResetWall()
+        {
+            if (!_isInitialized) return;
+
+            for (int y = 0; y <= resolutionY; y++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    _depthMap[x, y] = 0f;
+                }
+            }
+
+            _totalDigs = 0;
+            UpdateMeshFromDepthMap();
+            UpdateCollider();
+
+            Debug.Log($"[WallDeformableTerrain] {gameObject.name} reset to flat.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw wall bounds
+            Vector3 center = transform.position + transform.up * (wallHeight / 2f);
+
+            Gizmos.color = Color.cyan;
+            Gizmos.matrix = transform.localToWorldMatrix;
+            Gizmos.DrawWireCube(new Vector3(0, wallHeight / 2f, 0), new Vector3(wallWidth, wallHeight, 0.1f));
+
+            // Draw dig radius preview
+            Gizmos.color = Color.yellow;
+            Gizmos.DrawWireSphere(Vector3.zero, digRadius);
+        }
+    }
+}

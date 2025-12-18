@@ -1,0 +1,330 @@
+using UnityEngine;
+using System.Collections;
+
+namespace UnderTheFloor.FX
+{
+    public class DigHitEffect : MonoBehaviour
+    {
+        [Header("Visual Settings")]
+        [SerializeField] private ParticleSystem debrisParticles;
+        [SerializeField] private ParticleSystem dustParticles;
+        [SerializeField] private ParticleSystem sparkParticles;
+        [SerializeField] private Light flashLight;
+
+        [Header("Debris Settings")]
+        [SerializeField] private int debrisCount = 10;
+        [SerializeField] private float debrisSpeed = 3f;
+        [SerializeField] private float debrisLifetime = 1.5f;
+        [SerializeField] private float debrisSize = 0.08f;
+
+        [Header("Flash Settings")]
+        [SerializeField] private float flashIntensity = 2f;
+        [SerializeField] private float flashDuration = 0.1f;
+        [SerializeField] private Color flashColor = new Color(1f, 0.9f, 0.7f);
+
+        [Header("Audio")]
+        [SerializeField] private AudioSource audioSource;
+        [SerializeField] private AudioClip hitSound;
+        [SerializeField] private float volume = 1f;
+
+        private void Awake()
+        {
+            SetupDefaultParticles();
+
+            if (flashLight == null)
+            {
+                GameObject lightObj = new GameObject("FlashLight");
+                lightObj.transform.SetParent(transform);
+                lightObj.transform.localPosition = Vector3.zero;
+                flashLight = lightObj.AddComponent<Light>();
+                flashLight.type = LightType.Point;
+                flashLight.range = 3f;
+                flashLight.intensity = 0f;
+                flashLight.color = flashColor;
+            }
+
+            if (audioSource == null)
+            {
+                audioSource = gameObject.AddComponent<AudioSource>();
+                audioSource.playOnAwake = false;
+                audioSource.spatialBlend = 1f;
+            }
+        }
+
+        private void SetupDefaultParticles()
+        {
+            if (debrisParticles == null)
+            {
+                debrisParticles = CreateParticleSystem("Debris", debrisCount, debrisSpeed, debrisSize, debrisLifetime);
+            }
+
+            if (dustParticles == null)
+            {
+                dustParticles = CreateDustParticles();
+            }
+        }
+
+        private ParticleSystem CreateParticleSystem(string name, int count, float speed, float size, float lifetime)
+        {
+            GameObject obj = new GameObject(name);
+            obj.transform.SetParent(transform);
+            obj.transform.localPosition = Vector3.zero;
+
+            ParticleSystem ps = obj.AddComponent<ParticleSystem>();
+
+            // Stop the particle system before modifying duration
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+            var main = ps.main;
+            main.duration = lifetime;
+            main.loop = false;
+            main.startLifetime = lifetime;
+            main.startSpeed = speed;
+            main.startSize = size;
+            main.gravityModifier = 1f;
+            main.maxParticles = count * 2;
+            main.playOnAwake = false;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+            var emission = ps.emission;
+            emission.enabled = true;
+            emission.SetBursts(new ParticleSystem.Burst[] {
+                new ParticleSystem.Burst(0f, (short)count)
+            });
+
+            var shape = ps.shape;
+            shape.shapeType = ParticleSystemShapeType.Hemisphere;
+            shape.radius = 0.1f;
+
+            var colorOverLifetime = ps.colorOverLifetime;
+            colorOverLifetime.enabled = true;
+            Gradient gradient = new Gradient();
+            gradient.SetKeys(
+                new GradientColorKey[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) },
+                new GradientAlphaKey[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(0f, 1f) }
+            );
+            colorOverLifetime.color = gradient;
+
+            // Add renderer
+            var renderer = obj.GetComponent<ParticleSystemRenderer>();
+            renderer.material = new Material(Shader.Find("Particles/Standard Unlit"));
+            renderer.renderMode = ParticleSystemRenderMode.Billboard;
+
+            return ps;
+        }
+
+        private ParticleSystem CreateDustParticles()
+        {
+            GameObject obj = new GameObject("Dust");
+            obj.transform.SetParent(transform);
+            obj.transform.localPosition = Vector3.zero;
+
+            ParticleSystem ps = obj.AddComponent<ParticleSystem>();
+
+            // Stop the particle system before modifying duration
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+            var main = ps.main;
+            main.duration = 2f;
+            main.loop = false;
+            main.startLifetime = 2f;
+            main.startSpeed = 0.5f;
+            main.startSize = 0.3f;
+            main.gravityModifier = -0.1f; // Rise slightly
+            main.maxParticles = 20;
+            main.playOnAwake = false;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+            var emission = ps.emission;
+            emission.enabled = true;
+            emission.SetBursts(new ParticleSystem.Burst[] {
+                new ParticleSystem.Burst(0f, 10)
+            });
+
+            var shape = ps.shape;
+            shape.shapeType = ParticleSystemShapeType.Sphere;
+            shape.radius = 0.2f;
+
+            var colorOverLifetime = ps.colorOverLifetime;
+            colorOverLifetime.enabled = true;
+            Gradient gradient = new Gradient();
+            gradient.SetKeys(
+                new GradientColorKey[] {
+                    new GradientColorKey(new Color(0.6f, 0.5f, 0.4f), 0f),
+                    new GradientColorKey(new Color(0.4f, 0.35f, 0.3f), 1f)
+                },
+                new GradientAlphaKey[] {
+                    new GradientAlphaKey(0.5f, 0f),
+                    new GradientAlphaKey(0f, 1f)
+                }
+            );
+            colorOverLifetime.color = gradient;
+
+            var sizeOverLifetime = ps.sizeOverLifetime;
+            sizeOverLifetime.enabled = true;
+            sizeOverLifetime.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(
+                new Keyframe(0f, 0.5f),
+                new Keyframe(0.5f, 1f),
+                new Keyframe(1f, 1.5f)
+            ));
+
+            var renderer = obj.GetComponent<ParticleSystemRenderer>();
+            renderer.material = new Material(Shader.Find("Particles/Standard Unlit"));
+            renderer.renderMode = ParticleSystemRenderMode.Billboard;
+
+            return ps;
+        }
+
+        public void Play(Vector3 position, Vector3 normal, Color color)
+        {
+            transform.position = position;
+            transform.rotation = Quaternion.LookRotation(normal);
+
+            // Set particle colors
+            if (debrisParticles != null)
+            {
+                var main = debrisParticles.main;
+                main.startColor = color;
+                debrisParticles.Play();
+            }
+
+            if (dustParticles != null)
+            {
+                var main = dustParticles.main;
+                main.startColor = new Color(color.r * 0.8f, color.g * 0.8f, color.b * 0.8f, 0.5f);
+                dustParticles.Play();
+            }
+
+            // Flash light
+            StartCoroutine(FlashCoroutine());
+
+            // Play sound
+            if (hitSound != null && audioSource != null)
+            {
+                audioSource.pitch = Random.Range(0.9f, 1.1f);
+                audioSource.PlayOneShot(hitSound, volume);
+            }
+        }
+
+        public void PlaySparks(Vector3 position, Vector3 normal)
+        {
+            transform.position = position;
+            transform.rotation = Quaternion.LookRotation(normal);
+
+            if (sparkParticles == null)
+            {
+                sparkParticles = CreateSparkParticles();
+            }
+
+            sparkParticles.Play();
+
+            // Bright flash for sparks
+            if (flashLight != null)
+            {
+                flashLight.color = new Color(1f, 0.8f, 0.3f);
+                StartCoroutine(FlashCoroutine());
+            }
+        }
+
+        private ParticleSystem CreateSparkParticles()
+        {
+            GameObject obj = new GameObject("Sparks");
+            obj.transform.SetParent(transform);
+            obj.transform.localPosition = Vector3.zero;
+
+            ParticleSystem ps = obj.AddComponent<ParticleSystem>();
+
+            // Stop the particle system before modifying duration
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+            var main = ps.main;
+            main.duration = 0.5f;
+            main.loop = false;
+            main.startLifetime = 0.3f;
+            main.startSpeed = 8f;
+            main.startSize = 0.03f;
+            main.gravityModifier = 2f;
+            main.maxParticles = 30;
+            main.playOnAwake = false;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+            var emission = ps.emission;
+            emission.enabled = true;
+            emission.SetBursts(new ParticleSystem.Burst[] {
+                new ParticleSystem.Burst(0f, 20)
+            });
+
+            var shape = ps.shape;
+            shape.shapeType = ParticleSystemShapeType.Cone;
+            shape.angle = 45f;
+            shape.radius = 0.05f;
+
+            var colorOverLifetime = ps.colorOverLifetime;
+            colorOverLifetime.enabled = true;
+            Gradient gradient = new Gradient();
+            gradient.SetKeys(
+                new GradientColorKey[] {
+                    new GradientColorKey(Color.white, 0f),
+                    new GradientColorKey(new Color(1f, 0.6f, 0.2f), 0.5f),
+                    new GradientColorKey(new Color(1f, 0.3f, 0.1f), 1f)
+                },
+                new GradientAlphaKey[] {
+                    new GradientAlphaKey(1f, 0f),
+                    new GradientAlphaKey(1f, 0.5f),
+                    new GradientAlphaKey(0f, 1f)
+                }
+            );
+            colorOverLifetime.color = gradient;
+
+            // Add trail
+            var trails = ps.trails;
+            trails.enabled = true;
+            trails.ratio = 0.5f;
+            trails.lifetime = 0.2f;
+            trails.minVertexDistance = 0.02f;
+            trails.worldSpace = true;
+            trails.dieWithParticles = true;
+            trails.colorOverLifetime = gradient;
+
+            var renderer = obj.GetComponent<ParticleSystemRenderer>();
+            renderer.material = new Material(Shader.Find("Particles/Standard Unlit"));
+            renderer.trailMaterial = new Material(Shader.Find("Particles/Standard Unlit"));
+            renderer.renderMode = ParticleSystemRenderMode.Billboard;
+
+            return ps;
+        }
+
+        private IEnumerator FlashCoroutine()
+        {
+            if (flashLight == null) yield break;
+
+            flashLight.intensity = flashIntensity;
+
+            float elapsed = 0f;
+            while (elapsed < flashDuration)
+            {
+                elapsed += Time.deltaTime;
+                float t = elapsed / flashDuration;
+                flashLight.intensity = Mathf.Lerp(flashIntensity, 0f, t);
+                yield return null;
+            }
+
+            flashLight.intensity = 0f;
+        }
+
+        public void SetColors(Color debrisColor, Color dustColor)
+        {
+            if (debrisParticles != null)
+            {
+                var main = debrisParticles.main;
+                main.startColor = debrisColor;
+            }
+
+            if (dustParticles != null)
+            {
+                var main = dustParticles.main;
+                main.startColor = dustColor;
+            }
+        }
+    }
+}

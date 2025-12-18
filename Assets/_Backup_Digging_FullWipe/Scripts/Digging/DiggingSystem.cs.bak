@@ -1,0 +1,509 @@
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnderTheFloor.Managers;
+using UnderTheFloor.UI;
+using UnderTheFloor.Digging.VoxelTerrain;
+
+namespace UnderTheFloor.Digging
+{
+    public class DiggingSystem : MonoBehaviour
+    {
+        [Header("Digging Settings")]
+        [SerializeField] private float digDuration = 0.7f; // Time to complete one dig
+        [SerializeField] private LayerMask diggableLayer;
+        [SerializeField] private float digRange = 5f;  // Raycast range to find terrain
+        [SerializeField] private float digRadius = 0.5f; // Radius of each dig sphere
+        [SerializeField] private Transform digPoint;
+
+        // Note: Resource amounts are now determined by IDigTerrain.TryDigAt() via DigResult
+
+        [Header("Depth Settings")]
+        [SerializeField] private bool useDepthSystem = true;
+        [SerializeField] private float depthPerDig = 1.0f;
+
+        [Header("Audio")]
+        [SerializeField] private AudioClip[] digSounds;
+        [SerializeField] private AudioClip resourceFoundSound;
+
+        private AudioSource audioSource;
+        private Inventory.InventorySystem inventory;
+        private DepthManager depthManager;
+
+        // Digging state
+        private bool isDigging = false;
+        private float currentDigProgress = 0f;
+        private Vector3 currentHitPoint = Vector3.zero; // Store raycast hit point for deformation
+        private Vector3 currentHitNormal = Vector3.up; // Store hit normal for floor/wall detection
+        private Collider currentHitCollider = null; // Store hit collider
+        private IDigTerrain currentVoxelTerrain = null; // Store voxel terrain reference (ONLY supported system)
+        private float lastProgressLogTime = 0f;
+
+        // Threshold for floor vs wall detection (dot product with Vector3.up)
+        // > 0.7 = floor (facing upward), <= 0.7 = wall (facing sideways)
+        private const float FLOOR_NORMAL_THRESHOLD = 0.7f;
+
+        public static DiggingSystem Instance { get; private set; }
+
+        public bool IsDigging => isDigging;
+        public float DigProgress => currentDigProgress;
+        public float DigDuration => digDuration;
+
+        /// <summary>
+        /// Set the layer mask for digging raycasts.
+        /// Called by VoxelTerrainSetup to restrict raycasts to voxel terrain layer only.
+        /// </summary>
+        public void SetDiggableLayerMask(int mask)
+        {
+            diggableLayer = mask;
+            Debug.Log($"[DiggingSystem] Diggable layer mask set to: {mask} (layer {Mathf.RoundToInt(Mathf.Log(mask, 2))})");
+        }
+
+        /// <summary>
+        /// Get the current diggable layer mask for debugging.
+        /// </summary>
+        public int GetLayerMaskDebug() => diggableLayer;
+
+        private void Awake()
+        {
+            // Check if existing Instance is still valid (not destroyed)
+            if (Instance != null && Instance.gameObject == null)
+            {
+                Instance = null;
+            }
+
+            if (Instance == null)
+            {
+                Instance = this;
+                Debug.Log($"[DiggingSystem] Instance created on {gameObject.name}");
+            }
+            else if (Instance != this)
+            {
+                // IMPORTANT: Only destroy THIS COMPONENT, not the entire Player GameObject!
+                Debug.LogWarning($"[DiggingSystem] Duplicate found, destroying only this component. Existing instance on: {Instance.gameObject.name}");
+                Destroy(this);
+                return;
+            }
+
+            audioSource = GetComponent<AudioSource>();
+            if (audioSource == null)
+            {
+                audioSource = gameObject.AddComponent<AudioSource>();
+            }
+
+            // Force digRange to at least 5m - override old serialized values (which may be 2m)
+            if (digRange < 4f)
+            {
+                Debug.Log($"[DiggingSystem] digRange was too small ({digRange}m), forcing to 5m.");
+                digRange = 5f;
+            }
+        }
+
+        private void Start()
+        {
+            inventory = Inventory.InventorySystem.Instance;
+            depthManager = DepthManager.Instance;
+
+            if (digPoint == null)
+            {
+                digPoint = Camera.main?.transform;
+            }
+
+            // Auto-configure diggable layer if not set - use ALL layers for maximum compatibility
+            if (diggableLayer.value == 0)
+            {
+                diggableLayer = ~0;
+                Debug.Log("[DiggingSystem] Using all layers for digging raycast");
+            }
+
+            // Safety check for digDuration - must be positive and finite
+            if (digDuration <= 0f || float.IsInfinity(digDuration) || float.IsNaN(digDuration))
+            {
+                Debug.LogWarning($"[DiggingSystem] Invalid digDuration ({digDuration}), resetting to default 0.7f");
+                digDuration = 0.7f;
+            }
+
+            Debug.Log($"[DiggingSystem] Initialized. digRange: {digRange}, digDuration: {digDuration}s, depthPerDig: {depthPerDig}m");
+        }
+
+        private void Update()
+        {
+            // Skip if game is paused
+            if (Managers.GameManager.Instance != null && Managers.GameManager.Instance.IsPaused)
+            {
+                return;
+            }
+
+            // CRITICAL: Block input when any UI is open (machine UI, inventory, pause)
+            if (UIState.IsAnyUIOpen)
+            {
+                if (isDigging)
+                {
+                    StopDigging();
+                }
+                return;
+            }
+
+            // Also block if pointer is over UI element
+            if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+            {
+                if (isDigging)
+                {
+                    StopDigging();
+                }
+                return;
+            }
+
+            // On mouse button DOWN - try to start digging
+            if (Input.GetMouseButtonDown(0))
+            {
+                TryStartDigging();
+            }
+            // While mouse button is HELD - process digging
+            else if (Input.GetMouseButton(0))
+            {
+                if (isDigging)
+                {
+                    ProcessDigging();
+                }
+            }
+            // On mouse button UP - stop digging
+            else if (Input.GetMouseButtonUp(0))
+            {
+                if (isDigging)
+                {
+                    StopDigging();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Called once when mouse button is pressed down.
+        /// Uses RaycastAll to find IDigTerrain (voxel system) ONLY.
+        /// NO LEGACY FALLBACK - dig is canceled if no IDigTerrain is found.
+        /// </summary>
+        private void TryStartDigging()
+        {
+            if (digPoint == null) return;
+
+            Ray ray = new Ray(digPoint.position, digPoint.forward);
+            Debug.DrawRay(digPoint.position, digPoint.forward * digRange, Color.green, 1f);
+
+            Debug.Log($"[DiggingSystem] ========== TryStartDigging (VOXEL ONLY) ==========");
+            Debug.Log($"[DiggingSystem] Ray origin: {digPoint.position}, dir: {digPoint.forward}");
+            Debug.Log($"[DiggingSystem] Range: {digRange}, LayerMask: {diggableLayer.value}");
+
+            // Use RaycastAll to get ALL hits, then look for IDigTerrain
+            RaycastHit[] hits = Physics.RaycastAll(ray, digRange, diggableLayer, QueryTriggerInteraction.Ignore);
+
+            if (hits.Length == 0)
+            {
+                Debug.Log($"[DiggingSystem] RAYCAST: no hits within range {digRange}m");
+                Debug.Log($"[DiggingSystem] ======================================");
+                return;
+            }
+
+            // Sort hits by distance (closest first)
+            System.Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+
+            Debug.Log($"[DiggingSystem] Found {hits.Length} raycast hits:");
+            for (int i = 0; i < hits.Length; i++)
+            {
+                var h = hits[i];
+                bool hasVoxel = h.collider.GetComponent<IDigTerrain>() != null || h.collider.GetComponentInParent<IDigTerrain>() != null;
+                Debug.Log($"[DiggingSystem]   [{i}] {h.collider.name} at {h.distance:F2}m - IDigTerrain={hasVoxel}");
+            }
+
+            // Look for IDigTerrain (VOXEL SYSTEM) in ALL hits - THIS IS THE ONLY SUPPORTED SYSTEM
+            IDigTerrain voxelTerrain = null;
+            RaycastHit voxelHit = default;
+            bool foundVoxelTerrain = false;
+
+            foreach (var hit in hits)
+            {
+                var terrain = hit.collider.GetComponent<IDigTerrain>();
+                if (terrain == null)
+                {
+                    terrain = hit.collider.GetComponentInParent<IDigTerrain>();
+                }
+
+                if (terrain != null && terrain.IsInitialized)
+                {
+                    voxelTerrain = terrain;
+                    voxelHit = hit;
+                    foundVoxelTerrain = true;
+                    break;
+                }
+            }
+
+            if (foundVoxelTerrain)
+            {
+                MonoBehaviour terrainMB = voxelTerrain as MonoBehaviour;
+                Debug.Log($"[DiggingSystem] ############################################");
+                Debug.Log($"[DiggingSystem] DIG SYSTEM SELECTED: VOXEL (IDigTerrain)");
+                Debug.Log($"[DiggingSystem]   Terrain: {terrainMB?.GetType().Name ?? "Unknown"}");
+                Debug.Log($"[DiggingSystem]   Collider: '{voxelHit.collider.name}'");
+                Debug.Log($"[DiggingSystem]   Hit pos: {voxelHit.point}");
+                Debug.Log($"[DiggingSystem]   Hit normal: {voxelHit.normal}");
+                Debug.Log($"[DiggingSystem]   Distance: {voxelHit.distance:F2}m");
+                Debug.Log($"[DiggingSystem] ############################################");
+                StartDiggingWithVoxelTerrain(voxelHit, voxelTerrain);
+                Debug.Log($"[DiggingSystem] ======================================");
+                return;
+            }
+
+            // NO LEGACY FALLBACK - cancel dig
+            Debug.LogWarning($"[DiggingSystem] ############################################");
+            Debug.LogWarning($"[DiggingSystem] No IDigTerrain found – dig canceled (no legacy fallback).");
+            Debug.LogWarning($"[DiggingSystem] Hit {hits.Length} objects but none have IDigTerrain:");
+            for (int i = 0; i < Mathf.Min(hits.Length, 3); i++)
+            {
+                Debug.LogWarning($"[DiggingSystem]   - {hits[i].collider.name}");
+            }
+            Debug.LogWarning($"[DiggingSystem] ############################################");
+            Debug.Log($"[DiggingSystem] ======================================");
+        }
+
+        /// <summary>
+        /// Start digging with voxel terrain (ONLY SUPPORTED SYSTEM).
+        /// Stores hit info and terrain reference for CompleteDig.
+        /// </summary>
+        private void StartDiggingWithVoxelTerrain(RaycastHit hit, IDigTerrain voxelTerrain)
+        {
+            isDigging = true;
+            currentDigProgress = 0f;
+            currentHitPoint = hit.point;
+            currentHitNormal = hit.normal;
+            currentHitCollider = hit.collider;
+            currentVoxelTerrain = voxelTerrain;
+            lastProgressLogTime = Time.time;
+
+            MonoBehaviour terrainMB = voxelTerrain as MonoBehaviour;
+            Debug.Log($"[DiggingSystem] === Starting VOXEL dig at {hit.point} ===");
+            Debug.Log($"  Terrain: {terrainMB?.GetType().Name ?? "Unknown"}");
+            Debug.Log($"  Collider: {hit.collider.name}");
+
+            PlayDigSound();
+            Tools.HeldToolController.Instance?.StartDigging();
+        }
+
+        // LEGACY METHODS REMOVED - DiggingSystem now only supports IDigTerrain (voxel system)
+
+        /// <summary>
+        /// Process digging while mouse is held. Accumulates progress over time.
+        /// </summary>
+        private void ProcessDigging()
+        {
+            // Safety check - allow digging even without a DigSurface (unified platform mode)
+            if (!isDigging)
+            {
+                return;
+            }
+
+            // Get tool dig speed modifier (ensure it's at least 1.0 to prevent division issues)
+            float digSpeedModifier = 1f;
+            if (inventory?.CurrentTool != null && inventory.CurrentTool.digSpeed > 0f)
+            {
+                digSpeedModifier = inventory.CurrentTool.digSpeed;
+            }
+
+            // Calculate effective dig duration (ensure it's valid)
+            float effectiveDigDuration = digDuration / Mathf.Max(digSpeedModifier, 0.1f);
+
+            // Safety check for effectiveDigDuration
+            if (effectiveDigDuration <= 0f || float.IsInfinity(effectiveDigDuration) || float.IsNaN(effectiveDigDuration))
+            {
+                effectiveDigDuration = digDuration; // Fall back to base duration
+            }
+
+            // Increase progress
+            currentDigProgress += Time.deltaTime;
+
+            // Calculate percentage safely
+            float percent = Mathf.Clamp01(currentDigProgress / effectiveDigDuration) * 100f;
+
+            // Log progress every 0.2 seconds
+            if (Time.time - lastProgressLogTime >= 0.2f)
+            {
+                Debug.Log($"[DiggingSystem] Digging progress: {currentDigProgress:F2}/{effectiveDigDuration:F2} ({percent:F0}%)");
+                lastProgressLogTime = Time.time;
+            }
+
+            // Check if dig is complete
+            if (currentDigProgress >= effectiveDigDuration)
+            {
+                CompleteDig();
+            }
+        }
+
+        /// <summary>
+        /// Stop digging (called when mouse is released)
+        /// </summary>
+        private void StopDigging()
+        {
+            if (isDigging)
+            {
+                // Calculate effective duration safely
+                float digSpeedModifier = 1f;
+                if (inventory?.CurrentTool != null && inventory.CurrentTool.digSpeed > 0f)
+                {
+                    digSpeedModifier = inventory.CurrentTool.digSpeed;
+                }
+                float effectiveDigDuration = digDuration / Mathf.Max(digSpeedModifier, 0.1f);
+                if (effectiveDigDuration <= 0f || float.IsInfinity(effectiveDigDuration) || float.IsNaN(effectiveDigDuration))
+                {
+                    effectiveDigDuration = digDuration;
+                }
+
+                float percent = Mathf.Clamp01(currentDigProgress / effectiveDigDuration) * 100f;
+                Debug.Log($"[DiggingSystem] StopDigging - final progress: {currentDigProgress:F2}/{effectiveDigDuration:F2} ({percent:F0}%)");
+
+                // Notify held tool controller to stop dig animation
+                Tools.HeldToolController.Instance?.StopDigging();
+            }
+
+            isDigging = false;
+            currentDigProgress = 0f;
+            currentHitPoint = Vector3.zero;
+            currentHitNormal = Vector3.up;
+            currentHitCollider = null;
+            currentVoxelTerrain = null;
+        }
+
+        /// <summary>
+        /// Complete the dig - uses ONLY the stored currentVoxelTerrain (IDigTerrain).
+        /// NO LEGACY FALLBACK - only voxel system is supported.
+        /// </summary>
+        private void CompleteDig()
+        {
+            Debug.Log($"[DiggingSystem] ========== CompleteDig (VOXEL ONLY) ==========");
+            Debug.Log($"[DiggingSystem] Hit point (world): {currentHitPoint}");
+            Debug.Log($"[DiggingSystem] Hit collider: {(currentHitCollider != null ? currentHitCollider.name : "NULL")}");
+
+            // Check that we have a valid voxel terrain reference
+            if (currentVoxelTerrain == null)
+            {
+                Debug.LogError("[DiggingSystem] No voxel terrain stored - cannot dig! (legacy systems removed)");
+                currentDigProgress = 0f;
+                return;
+            }
+
+            if (!currentVoxelTerrain.IsInitialized)
+            {
+                Debug.LogError("[DiggingSystem] Voxel terrain is not initialized - cannot dig!");
+                currentDigProgress = 0f;
+                return;
+            }
+
+            // Get tool dig power (radius comes from serialized field)
+            float digPower = 1f;
+            if (inventory?.CurrentTool != null)
+            {
+                digPower = inventory.CurrentTool.digSpeed > 0 ? inventory.CurrentTool.digSpeed : 1f;
+            }
+
+            MonoBehaviour terrainMB = currentVoxelTerrain as MonoBehaviour;
+            string terrainType = terrainMB != null ? terrainMB.GetType().Name : "Unknown";
+
+            Debug.Log($"[DiggingSystem] ############################################");
+            Debug.Log($"[DiggingSystem] DIG SYSTEM: VOXEL (IDigTerrain) - ONLY SUPPORTED");
+            Debug.Log($"[DiggingSystem]   Terrain type: {terrainType}");
+            Debug.Log($"[DiggingSystem]   Collider: '{currentHitCollider?.name ?? "NULL"}'");
+            Debug.Log($"[DiggingSystem]   Hit pos: {currentHitPoint}");
+            Debug.Log($"[DiggingSystem]   Hit normal: {currentHitNormal}");
+            Debug.Log($"[DiggingSystem]   Power: {digPower}, Radius: {digRadius}");
+            Debug.Log($"[DiggingSystem] ############################################");
+
+            // Apply dig using voxel system
+            DigResult result = currentVoxelTerrain.TryDigAt(currentHitPoint, digPower, digRadius);
+
+            if (result.success)
+            {
+                float newDepth = result.currentDepth;
+
+                // Award resources based on DigResult
+                AwardDigResourcesFromResult(result);
+
+                // Update global depth
+                if (useDepthSystem && depthManager != null)
+                {
+                    depthManager.SetDepth(newDepth);
+                }
+
+                Debug.Log($"[DiggingSystem] VOXEL DIG SUCCESS!");
+                Debug.Log($"[DiggingSystem]   Volume removed: {result.volumeRemoved}");
+                Debug.Log($"[DiggingSystem]   Resource: {result.resourceType} x{result.resourceAmount}");
+                Debug.Log($"[DiggingSystem]   Depth: {newDepth:F2}m");
+            }
+            else
+            {
+                Debug.LogWarning($"[DiggingSystem] VOXEL DIG FAILED at {currentHitPoint}");
+            }
+
+            Debug.Log($"[DiggingSystem] ================================");
+
+            // Reset progress for continuous digging
+            currentDigProgress = 0f;
+            lastProgressLogTime = Time.time;
+        }
+
+        // REMOVED: AwardDigResources (legacy) - now using AwardDigResourcesFromResult for voxel system
+
+        /// <summary>
+        /// Award resources from a DigResult (new voxel system).
+        /// Uses the resource type and amount determined by the terrain based on depth/layer.
+        /// </summary>
+        private void AwardDigResourcesFromResult(DigResult result)
+        {
+            if (!result.success) return;
+
+            if (inventory != null)
+            {
+                int previousCount = inventory.GetResourceCount(result.resourceEnum);
+                inventory.AddResource(result.resourceEnum, result.resourceAmount);
+                int newCount = inventory.GetResourceCount(result.resourceEnum);
+                Debug.Log($"[DiggingSystem] {result.resourceType}: {previousCount} -> {newCount} (+{result.resourceAmount})");
+                Debug.Log($"[DiggingSystem] Layer {result.undergroundLayer} at depth {result.currentDepth:F1}m");
+            }
+
+            // Play dig complete sound
+            if (Audio.AudioManager.Instance != null)
+            {
+                Audio.AudioManager.Instance.PlayDigSound();
+            }
+            else if (resourceFoundSound != null && audioSource != null)
+            {
+                audioSource.PlayOneShot(resourceFoundSound);
+            }
+
+            // Damage tool
+            inventory?.DamageTool(1);
+        }
+
+        // REMOVED: ApplyDeformationAtPoint (legacy) - voxel system handles its own mesh deformation
+        // REMOVED: DetermineResource (legacy) - voxel system uses DigResult for resource determination
+
+        private void PlayDigSound()
+        {
+            // Try AudioManager first for consistent audio
+            if (Audio.AudioManager.Instance != null)
+            {
+                Audio.AudioManager.Instance.PlayDigSound();
+            }
+            else if (digSounds != null && digSounds.Length > 0 && audioSource != null)
+            {
+                // Fallback to local sounds
+                AudioClip clip = digSounds[Random.Range(0, digSounds.Length)];
+                audioSource.PlayOneShot(clip);
+            }
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (digPoint != null)
+            {
+                Gizmos.color = Color.red;
+                Gizmos.DrawRay(digPoint.position, digPoint.forward * digRange);
+            }
+        }
+    }
+}

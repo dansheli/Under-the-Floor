@@ -1,0 +1,88 @@
+using UnityEngine;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+
+namespace UnderTheFloor.Editor
+{
+    public static class DiggingCleanup
+    {
+        [MenuItem("UnderTheFloor/Cleanup/DELETE ALL DIGGING OBJECTS")]
+        public static void DeleteAllDiggingObjects()
+        {
+            int deleted = 0;
+
+            // Find all root objects in the scene
+            var rootObjects = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects();
+
+            foreach (var root in rootObjects)
+            {
+                deleted += DeleteDiggingObjectsRecursive(root);
+            }
+
+            // Also find objects by name patterns
+            string[] namesToDelete = new string[] {
+                "DigArea", "DigSurface", "DigSurfaceVisual", "DigGridManager",
+                "DiggableArea", "SimpleVoxelTerrain", "VoxelDigTerrain",
+                "UnifiedSoilTerrain", "DigShaftRoot", "HeightmapDigSurface"
+            };
+
+            foreach (var name in namesToDelete)
+            {
+                var obj = GameObject.Find(name);
+                while (obj != null)
+                {
+                    Debug.Log($"[DiggingCleanup] Deleting: {obj.name}");
+                    Object.DestroyImmediate(obj);
+                    deleted++;
+                    obj = GameObject.Find(name);
+                }
+            }
+
+            // Delete all DiggableTile objects
+            for (int x = 0; x < 10; x++)
+            {
+                for (int y = 0; y < 10; y++)
+                {
+                    var tileName = $"DiggableTile_{x}_{y}";
+                    var tile = GameObject.Find(tileName);
+                    if (tile != null)
+                    {
+                        Debug.Log($"[DiggingCleanup] Deleting: {tileName}");
+                        Object.DestroyImmediate(tile);
+                        deleted++;
+                    }
+                }
+            }
+
+            // Mark scene dirty and save
+            EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
+            EditorSceneManager.SaveOpenScenes();
+
+            Debug.Log($"[DiggingCleanup] Deleted {deleted} digging-related objects. Scene saved.");
+        }
+
+        private static int DeleteDiggingObjectsRecursive(GameObject obj)
+        {
+            int deleted = 0;
+
+            // Check if this object should be deleted
+            string name = obj.name.ToLower();
+            if (name.Contains("dig") || name.Contains("voxel") || name.Contains("shaft") ||
+                name.Contains("soil") || name.Contains("tunnel"))
+            {
+                Debug.Log($"[DiggingCleanup] Deleting: {obj.name}");
+                Object.DestroyImmediate(obj);
+                return 1;
+            }
+
+            // Check children (iterate backwards to avoid index issues)
+            for (int i = obj.transform.childCount - 1; i >= 0; i--)
+            {
+                var child = obj.transform.GetChild(i);
+                deleted += DeleteDiggingObjectsRecursive(child.gameObject);
+            }
+
+            return deleted;
+        }
+    }
+}

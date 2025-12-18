@@ -1,0 +1,199 @@
+using UnityEngine;
+using UnityEngine.Events;
+using System;
+
+namespace UnderTheFloor.Managers
+{
+    public class DepthManager : MonoBehaviour
+    {
+        [Header("Depth Settings")]
+        [SerializeField] private float currentDepth = 0f;
+        [SerializeField] private float depthIncreasePerTile = 1f;
+        [SerializeField] private float maxDepth = 100f;
+
+        [Header("Visual Depth Settings")]
+        [SerializeField] private float targetVisualDepth = 20f; // Depth at which visual deformation reaches max
+
+        [Header("Layer Thresholds")]
+        [SerializeField] private float soilMaxDepth = 10f;
+        [SerializeField] private float clayMaxDepth = 20f;
+        [SerializeField] private float rockMaxDepth = 35f;
+        [SerializeField] private float metalMaxDepth = 45f;
+        // Layer 5 (Ancient Ruins) starts at 45m+
+
+        [Header("Events")]
+        public UnityEvent<float> OnDepthChanged;
+        public UnityEvent<int> OnLayerChanged;
+        public UnityEvent OnAncientRuinsReached;
+
+        /// <summary>
+        /// Static event fired when depth changes, providing normalized depth (0-1).
+        /// Used by visual systems like DigSurfaceDeformer.
+        /// </summary>
+        public static event Action<float> OnDepthNormalizedChanged;
+
+        public static DepthManager Instance { get; private set; }
+
+        public float CurrentDepth => currentDepth;
+        public float MaxDepth => maxDepth;
+        public float DepthIncreasePerTile => depthIncreasePerTile;
+        public int CurrentLayer => GetLayerAtDepth(currentDepth);
+        public float DepthProgress => currentDepth / maxDepth;
+
+        private int previousLayer = 1;
+
+        private void Awake()
+        {
+            if (Instance == null)
+            {
+                Instance = this;
+
+                // DontDestroyOnLoad only works on root GameObjects
+                if (transform.parent != null)
+                {
+                    transform.SetParent(null);
+                }
+                DontDestroyOnLoad(gameObject);
+            }
+            else
+            {
+                Destroy(gameObject);
+            }
+        }
+
+        private void Start()
+        {
+            previousLayer = CurrentLayer;
+            OnDepthChanged?.Invoke(currentDepth);
+        }
+
+        /// <summary>
+        /// Add depth when a tile is dug. Returns the new depth.
+        /// </summary>
+        public float AddDepth(float amount)
+        {
+            float oldDepth = currentDepth;
+            currentDepth = Mathf.Clamp(currentDepth + amount, 0f, maxDepth);
+
+            Debug.Log($"[DepthManager] AddDepth called: amount={amount}, old={oldDepth}, new={currentDepth}");
+
+            if (currentDepth != oldDepth)
+            {
+                OnDepthChanged?.Invoke(currentDepth);
+                Debug.Log($"[DepthManager] Fired OnDepthChanged event with value: {currentDepth}");
+
+                // Fire normalized depth event for visual systems
+                float normalized = Mathf.Clamp01(currentDepth / targetVisualDepth);
+                OnDepthNormalizedChanged?.Invoke(normalized);
+
+                // Fire GameEvents for HUD
+                GameEvents.OnDepthReached?.Invoke(Mathf.FloorToInt(currentDepth));
+                Debug.Log($"[DepthManager] Fired GameEvents.OnDepthReached with value: {Mathf.FloorToInt(currentDepth)}");
+
+                // Check for layer change
+                int newLayer = CurrentLayer;
+                if (newLayer != previousLayer)
+                {
+                    OnLayerChanged?.Invoke(newLayer);
+                    previousLayer = newLayer;
+
+                    Debug.Log($"[DepthManager] Entered Layer {newLayer}: {GetLayerName(newLayer)} at depth {currentDepth}m");
+
+                    // Special event for Ancient Ruins
+                    if (newLayer == 5)
+                    {
+                        OnAncientRuinsReached?.Invoke();
+                    }
+                }
+            }
+
+            return currentDepth;
+        }
+
+        /// <summary>
+        /// Add depth equal to one tile.
+        /// </summary>
+        public float AddTileDepth()
+        {
+            return AddDepth(depthIncreasePerTile);
+        }
+
+        /// <summary>
+        /// Get the underground layer (1-5) at a specific depth.
+        /// </summary>
+        public int GetLayerAtDepth(float depth)
+        {
+            if (depth <= soilMaxDepth) return 1;      // Soil
+            if (depth <= clayMaxDepth) return 2;      // Clay
+            if (depth <= rockMaxDepth) return 3;      // Rock/Coal
+            if (depth <= metalMaxDepth) return 4;     // Metal/Iron/Copper
+            return 5;                                  // Ancient Ruins
+        }
+
+        /// <summary>
+        /// Get the name of an underground layer.
+        /// </summary>
+        public string GetLayerName(int layer)
+        {
+            return layer switch
+            {
+                1 => "Soil",
+                2 => "Clay",
+                3 => "Rock & Coal",
+                4 => "Metal Deposits",
+                5 => "Ancient Ruins",
+                _ => "Unknown"
+            };
+        }
+
+        /// <summary>
+        /// Get depth range for a specific layer.
+        /// </summary>
+        public (float min, float max) GetLayerDepthRange(int layer)
+        {
+            return layer switch
+            {
+                1 => (0f, soilMaxDepth),
+                2 => (soilMaxDepth, clayMaxDepth),
+                3 => (clayMaxDepth, rockMaxDepth),
+                4 => (rockMaxDepth, metalMaxDepth),
+                5 => (metalMaxDepth, maxDepth),
+                _ => (0f, maxDepth)
+            };
+        }
+
+        /// <summary>
+        /// Get normalized progress within current layer (0-1).
+        /// </summary>
+        public float GetLayerProgress()
+        {
+            var (min, max) = GetLayerDepthRange(CurrentLayer);
+            return Mathf.Clamp01((currentDepth - min) / (max - min));
+        }
+
+        /// <summary>
+        /// Reset depth to zero.
+        /// </summary>
+        public void ResetDepth()
+        {
+            currentDepth = 0f;
+            previousLayer = 1;
+            OnDepthChanged?.Invoke(currentDepth);
+            OnLayerChanged?.Invoke(1);
+            OnDepthNormalizedChanged?.Invoke(0f);
+        }
+
+        /// <summary>
+        /// Set depth directly (for loading saves).
+        /// </summary>
+        public void SetDepth(float depth)
+        {
+            currentDepth = Mathf.Clamp(depth, 0f, maxDepth);
+            previousLayer = CurrentLayer;
+            OnDepthChanged?.Invoke(currentDepth);
+            OnLayerChanged?.Invoke(CurrentLayer);
+            float normalized = Mathf.Clamp01(currentDepth / targetVisualDepth);
+            OnDepthNormalizedChanged?.Invoke(normalized);
+        }
+    }
+}

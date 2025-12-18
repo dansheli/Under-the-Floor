@@ -1,0 +1,580 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Heightmap-based dig surface that supports LOCAL deformation.
+    /// Each dig affects only the area around the hit point, creating organic, overlapping dents.
+    /// Depth is calculated from the actual center height, not from dig count.
+    /// </summary>
+    [RequireComponent(typeof(MeshFilter))]
+    [RequireComponent(typeof(MeshRenderer))]
+    public class HeightmapDigSurface : MonoBehaviour
+    {
+        [Header("Surface Settings")]
+        [SerializeField] private float surfaceSize = 6f;
+        [SerializeField] private int gridResolution = 48; // 48x48 grid for smooth deformation
+        [SerializeField] private Color surfaceColor = new Color(0.45f, 0.32f, 0.18f, 1f);
+
+        [Header("Dig Settings")]
+        [SerializeField] private float digRadius = 1.2f;
+        [SerializeField] private float digDepthPerAction = 0.3f;
+        [SerializeField] private float maxLocalDepth = 15f;
+        [SerializeField] private float edgeSoftness = 0.4f;
+
+        [Header("Noise Settings")]
+        [SerializeField] private float noiseAmplitude = 0.08f;
+        [SerializeField] private float noiseScale = 3f;
+        [SerializeField] private float noiseSeed = 0f;
+
+        [Header("Center Depth Sampling")]
+        [SerializeField] private float centerSampleRadius = 0.5f;
+        [SerializeField] private float worldUnitsPerMeter = 1f;
+
+        [Header("Collider Settings")]
+        [SerializeField] private bool updateColliderOnDig = true;
+        [SerializeField] private int colliderUpdateFrameInterval = 1;
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+        [SerializeField] private bool showGizmos = true;
+
+        // Components
+        private MeshFilter meshFilter;
+        private MeshRenderer meshRenderer;
+        private MeshCollider meshCollider;
+        private Mesh digMesh;
+
+        // Heightmap data
+        private float[,] heightmap;
+        private Vector3[] vertices;
+        private Vector2[] uvs;
+        private int[] triangles;
+
+        // State
+        private bool isInitialized = false;
+        private float originalCenterY = 0f;
+        private Vector3 shaftCenterWorld;
+        private int framesSinceColliderUpdate = 0;
+        private int totalDigCount = 0;
+
+        // Public accessors
+        public static HeightmapDigSurface Instance { get; private set; }
+        public float SurfaceSize => surfaceSize;
+        public float DigRadius => digRadius;
+        public float CurrentCenterDepth => CalculateCenterDepth();
+        public bool IsInitialized => isInitialized;
+
+        private void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                Debug.LogWarning($"[HeightmapDigSurface] Duplicate instance found, destroying {gameObject.name}");
+                Destroy(this);
+                return;
+            }
+            Instance = this;
+
+            meshFilter = GetComponent<MeshFilter>();
+            meshRenderer = GetComponent<MeshRenderer>();
+
+            // Initialize noise seed
+            if (noiseSeed == 0f)
+            {
+                noiseSeed = Random.Range(0f, 10000f);
+            }
+        }
+
+        private void Start()
+        {
+            Initialize();
+        }
+
+        /// <summary>
+        /// Initialize the heightmap and mesh.
+        /// </summary>
+        public void Initialize()
+        {
+            if (isInitialized) return;
+
+            // Store original center position
+            shaftCenterWorld = transform.position;
+            originalCenterY = shaftCenterWorld.y;
+
+            // Create heightmap (all zeros = flat surface)
+            heightmap = new float[gridResolution + 1, gridResolution + 1];
+
+            // Create mesh
+            CreateMesh();
+
+            // Setup collider
+            SetupCollider();
+
+            // Setup material
+            SetupMaterial();
+
+            isInitialized = true;
+
+            Debug.Log($"[HeightmapDigSurface] === INITIALIZED (LOCAL DIGGING MODE) ===");
+            Debug.Log($"  Grid: {gridResolution}x{gridResolution} ({(gridResolution + 1) * (gridResolution + 1)} vertices)");
+            Debug.Log($"  Surface size: {surfaceSize}x{surfaceSize}");
+            Debug.Log($"  Dig radius: {digRadius}, depth per dig: {digDepthPerAction}");
+            Debug.Log($"  Center position: {shaftCenterWorld}");
+        }
+
+        /// <summary>
+        /// Create the subdivided plane mesh from heightmap.
+        /// </summary>
+        private void CreateMesh()
+        {
+            digMesh = new Mesh();
+            digMesh.name = "HeightmapDigSurface";
+
+            int vertexCount = (gridResolution + 1) * (gridResolution + 1);
+            vertices = new Vector3[vertexCount];
+            uvs = new Vector2[vertexCount];
+            triangles = new int[gridResolution * gridResolution * 6];
+
+            float halfSize = surfaceSize / 2f;
+            float cellSize = surfaceSize / gridResolution;
+
+            // Generate vertices
+            int vertIndex = 0;
+            for (int z = 0; z <= gridResolution; z++)
+            {
+                for (int x = 0; x <= gridResolution; x++)
+                {
+                    float xPos = -halfSize + x * cellSize;
+                    float zPos = -halfSize + z * cellSize;
+                    float yPos = heightmap[x, z]; // Height from heightmap
+
+                    vertices[vertIndex] = new Vector3(xPos, yPos, zPos);
+                    uvs[vertIndex] = new Vector2((float)x / gridResolution, (float)z / gridResolution);
+                    vertIndex++;
+                }
+            }
+
+            // Generate triangles
+            int triIndex = 0;
+            for (int z = 0; z < gridResolution; z++)
+            {
+                for (int x = 0; x < gridResolution; x++)
+                {
+                    int bottomLeft = z * (gridResolution + 1) + x;
+                    int bottomRight = bottomLeft + 1;
+                    int topLeft = bottomLeft + gridResolution + 1;
+                    int topRight = topLeft + 1;
+
+                    // First triangle
+                    triangles[triIndex++] = bottomLeft;
+                    triangles[triIndex++] = topLeft;
+                    triangles[triIndex++] = topRight;
+
+                    // Second triangle
+                    triangles[triIndex++] = bottomLeft;
+                    triangles[triIndex++] = topRight;
+                    triangles[triIndex++] = bottomRight;
+                }
+            }
+
+            digMesh.vertices = vertices;
+            digMesh.uv = uvs;
+            digMesh.triangles = triangles;
+            digMesh.RecalculateNormals();
+            digMesh.RecalculateBounds();
+
+            meshFilter.mesh = digMesh;
+        }
+
+        /// <summary>
+        /// Setup the mesh collider.
+        /// </summary>
+        private void SetupCollider()
+        {
+            meshCollider = GetComponent<MeshCollider>();
+            if (meshCollider == null)
+            {
+                meshCollider = gameObject.AddComponent<MeshCollider>();
+            }
+
+            meshCollider.sharedMesh = digMesh;
+            meshCollider.convex = false; // Non-convex for accurate collision
+
+            // Ensure we're on a ground layer
+            int groundLayer = LayerMask.NameToLayer("Ground");
+            if (groundLayer == -1) groundLayer = 0;
+            gameObject.layer = groundLayer;
+        }
+
+        /// <summary>
+        /// Setup the material.
+        /// </summary>
+        private void SetupMaterial()
+        {
+            if (meshRenderer.sharedMaterial == null)
+            {
+                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+                if (shader == null) shader = Shader.Find("Standard");
+
+                Material mat = new Material(shader);
+                mat.color = surfaceColor;
+                mat.SetColor("_BaseColor", surfaceColor);
+                mat.SetFloat("_Smoothness", 0.1f);
+                meshRenderer.material = mat;
+            }
+        }
+
+        /// <summary>
+        /// Perform a LOCAL dig at the specified world position.
+        /// Only affects vertices within digRadius of the hit point.
+        /// Returns the new center depth in meters.
+        /// </summary>
+        public float DigAt(Vector3 worldPoint)
+        {
+            return DigAt(worldPoint, digRadius, digDepthPerAction);
+        }
+
+        /// <summary>
+        /// Perform a LOCAL dig with custom radius and depth.
+        /// </summary>
+        public float DigAt(Vector3 worldPoint, float radius, float depth)
+        {
+            if (!isInitialized)
+            {
+                Debug.LogWarning("[HeightmapDigSurface] Cannot dig - not initialized!");
+                return 0f;
+            }
+
+            // Convert world point to local coordinates
+            Vector3 localPoint = transform.InverseTransformPoint(worldPoint);
+
+            // Convert to grid coordinates
+            float halfSize = surfaceSize / 2f;
+            float cellSize = surfaceSize / gridResolution;
+
+            // Calculate grid center for the hit point
+            float gridXFloat = (localPoint.x + halfSize) / cellSize;
+            float gridZFloat = (localPoint.z + halfSize) / cellSize;
+
+            // Calculate radius in grid cells
+            float radiusInCells = radius / cellSize;
+            int cellRadius = Mathf.CeilToInt(radiusInCells) + 1;
+
+            int centerX = Mathf.RoundToInt(gridXFloat);
+            int centerZ = Mathf.RoundToInt(gridZFloat);
+
+            int modifiedCount = 0;
+            float innerRadius = radius - edgeSoftness;
+
+            // Iterate through cells within range
+            for (int z = centerZ - cellRadius; z <= centerZ + cellRadius; z++)
+            {
+                for (int x = centerX - cellRadius; x <= centerX + cellRadius; x++)
+                {
+                    // Bounds check
+                    if (x < 0 || x > gridResolution || z < 0 || z > gridResolution)
+                        continue;
+
+                    // Calculate world distance from hit point
+                    float worldX = -halfSize + x * cellSize;
+                    float worldZ = -halfSize + z * cellSize;
+                    float dx = worldX - localPoint.x;
+                    float dz = worldZ - localPoint.z;
+                    float distance = Mathf.Sqrt(dx * dx + dz * dz);
+
+                    // Skip if outside radius
+                    if (distance > radius + edgeSoftness)
+                        continue;
+
+                    // Calculate falloff
+                    float falloff = 1f;
+                    if (distance > innerRadius)
+                    {
+                        falloff = 1f - SmoothStep(innerRadius, radius + edgeSoftness, distance);
+                    }
+
+                    // Apply depth with falloff
+                    float depthToApply = depth * falloff;
+
+                    // Add noise for organic look
+                    float noiseX = (worldX + noiseSeed) * noiseScale;
+                    float noiseZ = (worldZ + noiseSeed) * noiseScale;
+                    float noise = (Mathf.PerlinNoise(noiseX, noiseZ) * 2f - 1f) * noiseAmplitude;
+                    depthToApply += noise * falloff;
+
+                    // Apply to heightmap (negative Y = digging down)
+                    float newHeight = heightmap[x, z] - depthToApply;
+
+                    // Clamp to max depth
+                    newHeight = Mathf.Max(newHeight, -maxLocalDepth);
+
+                    if (Mathf.Abs(heightmap[x, z] - newHeight) > 0.001f)
+                    {
+                        heightmap[x, z] = newHeight;
+                        modifiedCount++;
+                    }
+                }
+            }
+
+            totalDigCount++;
+
+            // Update the mesh
+            UpdateMeshFromHeightmap();
+
+            // Update collider (can be throttled for performance)
+            if (updateColliderOnDig)
+            {
+                framesSinceColliderUpdate++;
+                if (framesSinceColliderUpdate >= colliderUpdateFrameInterval)
+                {
+                    UpdateCollider();
+                    framesSinceColliderUpdate = 0;
+                }
+            }
+
+            // Calculate and return the new center depth
+            float centerDepth = CalculateCenterDepth();
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[HeightmapDigSurface] DigAt: hitLocal=({localPoint.x:F2}, {localPoint.z:F2}), " +
+                          $"grid=({centerX}, {centerZ}), modified={modifiedCount} cells, " +
+                          $"centerDepth={centerDepth:F2}m, totalDigs={totalDigCount}");
+            }
+
+            return centerDepth;
+        }
+
+        /// <summary>
+        /// Update the mesh vertices from the heightmap.
+        /// </summary>
+        private void UpdateMeshFromHeightmap()
+        {
+            float halfSize = surfaceSize / 2f;
+            float cellSize = surfaceSize / gridResolution;
+
+            int vertIndex = 0;
+            for (int z = 0; z <= gridResolution; z++)
+            {
+                for (int x = 0; x <= gridResolution; x++)
+                {
+                    float xPos = -halfSize + x * cellSize;
+                    float zPos = -halfSize + z * cellSize;
+                    float yPos = heightmap[x, z];
+
+                    vertices[vertIndex] = new Vector3(xPos, yPos, zPos);
+                    vertIndex++;
+                }
+            }
+
+            digMesh.vertices = vertices;
+            digMesh.RecalculateNormals();
+            digMesh.RecalculateBounds();
+        }
+
+        /// <summary>
+        /// Update the mesh collider to match the deformed mesh.
+        /// </summary>
+        public void UpdateCollider()
+        {
+            if (meshCollider == null) return;
+
+            // Force collider refresh
+            meshCollider.sharedMesh = null;
+            meshCollider.sharedMesh = digMesh;
+        }
+
+        /// <summary>
+        /// Calculate the current depth at the shaft center.
+        /// This samples the heightmap at and around the center position.
+        /// </summary>
+        public float CalculateCenterDepth()
+        {
+            if (!isInitialized || heightmap == null)
+                return 0f;
+
+            float cellSize = surfaceSize / gridResolution;
+            int centerCellRadius = Mathf.CeilToInt(centerSampleRadius / cellSize);
+            int centerX = gridResolution / 2;
+            int centerZ = gridResolution / 2;
+
+            float totalHeight = 0f;
+            int sampleCount = 0;
+
+            // Sample heights in a small radius around center
+            for (int z = centerZ - centerCellRadius; z <= centerZ + centerCellRadius; z++)
+            {
+                for (int x = centerX - centerCellRadius; x <= centerX + centerCellRadius; x++)
+                {
+                    if (x >= 0 && x <= gridResolution && z >= 0 && z <= gridResolution)
+                    {
+                        // Calculate distance from exact center
+                        float dx = x - centerX;
+                        float dz = z - centerZ;
+                        float dist = Mathf.Sqrt(dx * dx + dz * dz) * cellSize;
+
+                        if (dist <= centerSampleRadius)
+                        {
+                            totalHeight += heightmap[x, z];
+                            sampleCount++;
+                        }
+                    }
+                }
+            }
+
+            if (sampleCount == 0)
+            {
+                // Fallback: just use exact center
+                return -heightmap[centerX, centerZ] / worldUnitsPerMeter;
+            }
+
+            float averageHeight = totalHeight / sampleCount;
+
+            // Depth = how far below original (negative heightmap values = positive depth)
+            float depthMeters = -averageHeight / worldUnitsPerMeter;
+
+            return Mathf.Max(0f, depthMeters);
+        }
+
+        /// <summary>
+        /// Get the height at a specific world position.
+        /// </summary>
+        public float GetHeightAt(Vector3 worldPoint)
+        {
+            if (!isInitialized) return 0f;
+
+            Vector3 localPoint = transform.InverseTransformPoint(worldPoint);
+            float halfSize = surfaceSize / 2f;
+            float cellSize = surfaceSize / gridResolution;
+
+            int x = Mathf.RoundToInt((localPoint.x + halfSize) / cellSize);
+            int z = Mathf.RoundToInt((localPoint.z + halfSize) / cellSize);
+
+            x = Mathf.Clamp(x, 0, gridResolution);
+            z = Mathf.Clamp(z, 0, gridResolution);
+
+            return heightmap[x, z];
+        }
+
+        /// <summary>
+        /// Get the lowest point on the surface (deepest dig).
+        /// </summary>
+        public float GetLowestHeight()
+        {
+            if (!isInitialized) return 0f;
+
+            float lowest = 0f;
+            for (int z = 0; z <= gridResolution; z++)
+            {
+                for (int x = 0; x <= gridResolution; x++)
+                {
+                    if (heightmap[x, z] < lowest)
+                    {
+                        lowest = heightmap[x, z];
+                    }
+                }
+            }
+            return lowest;
+        }
+
+        /// <summary>
+        /// Reset the surface to flat.
+        /// </summary>
+        public void ResetSurface()
+        {
+            if (!isInitialized) return;
+
+            for (int z = 0; z <= gridResolution; z++)
+            {
+                for (int x = 0; x <= gridResolution; x++)
+                {
+                    heightmap[x, z] = 0f;
+                }
+            }
+
+            totalDigCount = 0;
+            UpdateMeshFromHeightmap();
+            UpdateCollider();
+
+            Debug.Log("[HeightmapDigSurface] Surface reset to flat.");
+        }
+
+        /// <summary>
+        /// Smooth step function for natural edge falloff.
+        /// </summary>
+        private float SmoothStep(float edge0, float edge1, float x)
+        {
+            float t = Mathf.Clamp01((x - edge0) / (edge1 - edge0));
+            return t * t * (3f - 2f * t);
+        }
+
+        /// <summary>
+        /// Set configuration at runtime.
+        /// </summary>
+        public void SetDigParameters(float radius, float depthPerDig)
+        {
+            digRadius = radius;
+            digDepthPerAction = depthPerDig;
+            Debug.Log($"[HeightmapDigSurface] Dig parameters updated: radius={radius}, depth={depthPerDig}");
+        }
+
+        private void OnDestroy()
+        {
+            if (Instance == this)
+            {
+                Instance = null;
+            }
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (!showGizmos) return;
+
+            Vector3 center = transform.position;
+
+            // Draw surface bounds
+            Gizmos.color = Color.green;
+            float halfSize = surfaceSize / 2f;
+            Vector3 corner1 = center + new Vector3(-halfSize, 0, -halfSize);
+            Vector3 corner2 = center + new Vector3(halfSize, 0, -halfSize);
+            Vector3 corner3 = center + new Vector3(halfSize, 0, halfSize);
+            Vector3 corner4 = center + new Vector3(-halfSize, 0, halfSize);
+            Gizmos.DrawLine(corner1, corner2);
+            Gizmos.DrawLine(corner2, corner3);
+            Gizmos.DrawLine(corner3, corner4);
+            Gizmos.DrawLine(corner4, corner1);
+
+            // Draw dig radius preview
+            Gizmos.color = Color.yellow;
+            DrawGizmoCircle(center, digRadius, 24);
+
+            // Draw center sample area
+            Gizmos.color = Color.cyan;
+            DrawGizmoCircle(center, centerSampleRadius, 16);
+
+            // Draw current depth line
+            if (isInitialized)
+            {
+                float depth = CalculateCenterDepth();
+                Gizmos.color = Color.red;
+                Gizmos.DrawLine(center, center + Vector3.down * depth);
+                Gizmos.DrawWireSphere(center + Vector3.down * depth, 0.2f);
+            }
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}

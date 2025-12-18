@@ -1,0 +1,481 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Moves the player and dig area downward as depth increases.
+    /// Listens to DepthManager and smoothly transitions vertical position.
+    /// </summary>
+    public class DepthVerticalMover : MonoBehaviour
+    {
+        [Header("References")]
+        [Tooltip("The player's root transform (or a parent above CharacterController)")]
+        [SerializeField] private Transform playerRoot;
+
+        [Tooltip("The dig area root transform that moves down with the player")]
+        [SerializeField] private Transform digAreaRoot;
+
+        [Tooltip("Optional: The dig shaft root that extends downward")]
+        [SerializeField] private Transform digShaftRoot;
+
+        [Tooltip("The dig platform that moves down with the player (auto-found if null)")]
+        [SerializeField] private Transform digPlatformTransform;
+
+        [Tooltip("The visual dig surface (DigSurfaceVisual) that shows the deformation")]
+        [SerializeField] private Transform digSurfaceVisual;
+
+        [Tooltip("The heightmap dig surface for local deformation (auto-found if null)")]
+        [SerializeField] private Transform heightmapDigSurface;
+
+        [Header("Movement Settings")]
+        [Tooltip("How many Unity world units the player descends per 1 meter of depth")]
+        [SerializeField] private float worldUnitsPerMeter = 0.5f;
+
+        [Tooltip("Smooth damp time for vertical movement")]
+        [SerializeField] private float smoothTime = 0.3f;
+
+        [Tooltip("Maximum descent rate per second (prevents teleporting)")]
+        [SerializeField] private float maxDescentSpeed = 5f;
+
+        [Header("Ground Settings")]
+        [Tooltip("Y offset from dig area to where player's feet should be")]
+        #pragma warning disable CS0414 // Field assigned but never used (legacy code)
+        [SerializeField] private float playerFootOffset = 0.1f;
+        #pragma warning restore CS0414
+
+        [Tooltip("Use CharacterController.Move instead of direct transform manipulation")]
+        [SerializeField] private bool useCharacterController = true;
+
+        [Header("Elevator Mode (DISABLED for local digging)")]
+        [Tooltip("When FALSE, the elevator system is disabled. Player stands on deformable terrain instead.")]
+        [SerializeField] private bool enableElevatorMode = false;
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        private float _startDigAreaY;
+        private float _startPlayerY;
+        private float _targetY;
+        private float _currentVelocity;
+        private CharacterController _characterController;
+        private bool _isInitialized = false;
+        private float _lastDepth = 0f;
+
+        public float CurrentTargetY => _targetY;
+        public float StartY => _startDigAreaY;
+
+        private void Start()
+        {
+            Initialize();
+        }
+
+        private void Initialize()
+        {
+            // Auto-find player if not assigned
+            if (playerRoot == null)
+            {
+                GameObject player = GameObject.FindGameObjectWithTag("Player");
+                if (player != null)
+                {
+                    playerRoot = player.transform;
+                }
+            }
+
+            // Auto-find dig area if not assigned
+            if (digAreaRoot == null)
+            {
+                GameObject digArea = GameObject.Find("DigArea");
+                if (digArea != null)
+                {
+                    digAreaRoot = digArea.transform;
+                }
+            }
+
+            if (playerRoot == null || digAreaRoot == null)
+            {
+                Debug.LogError("[DepthVerticalMover] Missing required references! playerRoot or digAreaRoot not found.");
+                return;
+            }
+
+            // Cache starting positions
+            _startDigAreaY = digAreaRoot.position.y;
+            _startPlayerY = playerRoot.position.y;
+            _targetY = _startDigAreaY;
+
+            // Get CharacterController
+            _characterController = playerRoot.GetComponent<CharacterController>();
+            if (_characterController == null)
+            {
+                _characterController = playerRoot.GetComponentInChildren<CharacterController>();
+            }
+
+            // Auto-find dig platform if not assigned
+            if (digPlatformTransform == null)
+            {
+                GameObject platform = GameObject.Find("DigPlatform");
+                if (platform != null)
+                {
+                    digPlatformTransform = platform.transform;
+                }
+            }
+
+            // Auto-find dig surface visual if not assigned
+            if (digSurfaceVisual == null)
+            {
+                GameObject visual = GameObject.Find("DigSurfaceVisual");
+                if (visual != null)
+                {
+                    digSurfaceVisual = visual.transform;
+                }
+            }
+
+            // Auto-find heightmap dig surface if not assigned
+            if (heightmapDigSurface == null)
+            {
+                HeightmapDigSurface heightmap = FindObjectOfType<HeightmapDigSurface>();
+                if (heightmap != null)
+                {
+                    heightmapDigSurface = heightmap.transform;
+                }
+            }
+
+            // Initialize target Y to starting position (depth 0 = no movement)
+            _targetY = _startDigAreaY;
+
+            // Mark as initialized BEFORE subscribing to events
+            _isInitialized = true;
+
+            // Subscribe to depth changes
+            if (DepthManager.Instance != null)
+            {
+                DepthManager.Instance.OnDepthChanged.AddListener(HandleDepthChanged);
+                _lastDepth = DepthManager.Instance.CurrentDepth;
+
+                // Only apply depth offset if we're already below depth 0 (e.g., loading a save)
+                if (_lastDepth > 0)
+                {
+                    HandleDepthChanged(_lastDepth);
+                }
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DepthVerticalMover] Initialized:");
+                Debug.Log($"  - playerRoot: {playerRoot.name} at Y={_startPlayerY:F2}");
+                Debug.Log($"  - digAreaRoot: {digAreaRoot.name} at Y={_startDigAreaY:F2}");
+                Debug.Log($"  - digPlatform: {(digPlatformTransform != null ? digPlatformTransform.name : "Not found (will auto-find)")}");
+                Debug.Log($"  - digSurfaceVisual: {(digSurfaceVisual != null ? digSurfaceVisual.name : "Not found (will auto-find)")}");
+                Debug.Log($"  - worldUnitsPerMeter: {worldUnitsPerMeter}");
+                Debug.Log($"  - CharacterController: {(_characterController != null ? "Found" : "Not found")}");
+            }
+        }
+
+        private void OnEnable()
+        {
+            // Re-subscribe if we get re-enabled
+            if (_isInitialized && DepthManager.Instance != null)
+            {
+                DepthManager.Instance.OnDepthChanged.RemoveListener(HandleDepthChanged);
+                DepthManager.Instance.OnDepthChanged.AddListener(HandleDepthChanged);
+            }
+        }
+
+        private void OnDisable()
+        {
+            if (DepthManager.Instance != null)
+            {
+                DepthManager.Instance.OnDepthChanged.RemoveListener(HandleDepthChanged);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (DepthManager.Instance != null)
+            {
+                DepthManager.Instance.OnDepthChanged.RemoveListener(HandleDepthChanged);
+            }
+        }
+
+        /// <summary>
+        /// Called when DepthManager reports a depth change.
+        /// </summary>
+        private void HandleDepthChanged(float currentDepth)
+        {
+            if (!_isInitialized) return;
+
+            _lastDepth = currentDepth;
+
+            // Calculate target Y position
+            // As depth increases, we go DOWN (negative Y direction)
+            _targetY = _startDigAreaY - (currentDepth * worldUnitsPerMeter);
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DepthVerticalMover] Depth changed to {currentDepth:F1}m -> targetY={_targetY:F2} (descent={currentDepth * worldUnitsPerMeter:F2} units)");
+            }
+        }
+
+        private void Update()
+        {
+            if (!_isInitialized || digAreaRoot == null) return;
+
+            // Skip elevator movement if disabled (local digging mode)
+            if (!enableElevatorMode)
+            {
+                return;
+            }
+
+            // Get current dig area Y
+            float currentDigY = digAreaRoot.position.y;
+
+            // Smoothly move toward target
+            float newDigY = Mathf.SmoothDamp(currentDigY, _targetY, ref _currentVelocity, smoothTime, maxDescentSpeed);
+
+            // Calculate how much we moved
+            float deltaY = newDigY - currentDigY;
+
+            // Only move if there's meaningful change
+            if (Mathf.Abs(deltaY) > 0.0001f)
+            {
+                // Move dig area
+                Vector3 digPos = digAreaRoot.position;
+                digPos.y = newDigY;
+                digAreaRoot.position = digPos;
+
+                // Move dig platform (the floor player stands on)
+                if (digPlatformTransform != null)
+                {
+                    Vector3 platformPos = digPlatformTransform.position;
+                    platformPos.y = newDigY + 0.05f; // Slightly above dig area
+                    digPlatformTransform.position = platformPos;
+                }
+
+                // Move visual dig surface (the deforming mesh)
+                if (digSurfaceVisual != null)
+                {
+                    Vector3 visualPos = digSurfaceVisual.position;
+                    visualPos.y = newDigY + 0.1f; // Slightly above platform
+                    digSurfaceVisual.position = visualPos;
+                }
+
+                // Move heightmap dig surface (local deformation system)
+                if (heightmapDigSurface != null)
+                {
+                    Vector3 heightmapPos = heightmapDigSurface.position;
+                    heightmapPos.y = newDigY + 0.05f; // At platform level
+                    heightmapDigSurface.position = heightmapPos;
+                }
+
+                // Move player
+                MovePlayer(deltaY);
+
+                // Move shaft if assigned (to keep walls aligned)
+                if (digShaftRoot != null)
+                {
+                    // Shaft root stays fixed - walls extend downward from basement floor
+                    // We don't move the shaft, only the dig surface and player
+                }
+
+                // Log position info when descending (but not every frame)
+                if (showDebugLogs && _lastDepth > 0.5f && Time.frameCount % 60 == 0)
+                {
+                    Vector3 playerPos = playerRoot.position;
+                    Vector3 shaftCenter = digAreaRoot.position;
+                    float distFromCenter = Vector2.Distance(
+                        new Vector2(playerPos.x, playerPos.z),
+                        new Vector2(shaftCenter.x, shaftCenter.z));
+                    Debug.Log($"[DepthVerticalMover] DESCENT: depth={_lastDepth:F1}m, playerY={playerPos.y:F2}, distFromShaftCenter={distFromCenter:F2}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Move the player by the given Y delta.
+        /// </summary>
+        private void MovePlayer(float deltaY)
+        {
+            if (playerRoot == null) return;
+
+            if (useCharacterController && _characterController != null && _characterController.enabled)
+            {
+                // Use CharacterController.Move for proper collision handling
+                _characterController.Move(new Vector3(0f, deltaY, 0f));
+            }
+            else
+            {
+                // Direct transform manipulation
+                Vector3 playerPos = playerRoot.position;
+                playerPos.y += deltaY;
+                playerRoot.position = playerPos;
+            }
+        }
+
+        /// <summary>
+        /// Teleport the player to match current depth immediately (for loading/resetting).
+        /// </summary>
+        public void TeleportToCurrentDepth()
+        {
+            if (!_isInitialized || DepthManager.Instance == null) return;
+
+            float currentDepth = DepthManager.Instance.CurrentDepth;
+            _targetY = _startDigAreaY - (currentDepth * worldUnitsPerMeter);
+            _currentVelocity = 0f;
+
+            // Instantly move dig area
+            Vector3 digPos = digAreaRoot.position;
+            float deltaY = _targetY - digPos.y;
+            digPos.y = _targetY;
+            digAreaRoot.position = digPos;
+
+            // Instantly move platform
+            if (digPlatformTransform != null)
+            {
+                Vector3 platformPos = digPlatformTransform.position;
+                platformPos.y = _targetY + 0.05f;
+                digPlatformTransform.position = platformPos;
+            }
+
+            // Instantly move visual dig surface
+            if (digSurfaceVisual != null)
+            {
+                Vector3 visualPos = digSurfaceVisual.position;
+                visualPos.y = _targetY + 0.1f;
+                digSurfaceVisual.position = visualPos;
+            }
+
+            // Instantly move heightmap dig surface
+            if (heightmapDigSurface != null)
+            {
+                Vector3 heightmapPos = heightmapDigSurface.position;
+                heightmapPos.y = _targetY + 0.05f;
+                heightmapDigSurface.position = heightmapPos;
+            }
+
+            // Instantly move player
+            if (useCharacterController && _characterController != null)
+            {
+                _characterController.enabled = false;
+                Vector3 playerPos = playerRoot.position;
+                playerPos.y += deltaY;
+                playerRoot.position = playerPos;
+                _characterController.enabled = true;
+            }
+            else
+            {
+                Vector3 playerPos = playerRoot.position;
+                playerPos.y += deltaY;
+                playerRoot.position = playerPos;
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DepthVerticalMover] Teleported to depth {currentDepth:F1}m, Y={_targetY:F2}");
+            }
+        }
+
+        /// <summary>
+        /// Reset to starting position (depth 0).
+        /// </summary>
+        public void ResetToStart()
+        {
+            _targetY = _startDigAreaY;
+            _currentVelocity = 0f;
+
+            if (digAreaRoot != null)
+            {
+                Vector3 digPos = digAreaRoot.position;
+                digPos.y = _startDigAreaY;
+                digAreaRoot.position = digPos;
+            }
+
+            if (digPlatformTransform != null)
+            {
+                Vector3 platformPos = digPlatformTransform.position;
+                platformPos.y = _startDigAreaY + 0.05f;
+                digPlatformTransform.position = platformPos;
+            }
+
+            if (digSurfaceVisual != null)
+            {
+                Vector3 visualPos = digSurfaceVisual.position;
+                visualPos.y = _startDigAreaY + 0.1f;
+                digSurfaceVisual.position = visualPos;
+            }
+
+            if (heightmapDigSurface != null)
+            {
+                Vector3 heightmapPos = heightmapDigSurface.position;
+                heightmapPos.y = _startDigAreaY + 0.05f;
+                heightmapDigSurface.position = heightmapPos;
+
+                // Also reset the heightmap surface itself
+                HeightmapDigSurface heightmap = heightmapDigSurface.GetComponent<HeightmapDigSurface>();
+                if (heightmap != null)
+                {
+                    heightmap.ResetSurface();
+                }
+            }
+
+            if (playerRoot != null)
+            {
+                if (useCharacterController && _characterController != null)
+                {
+                    _characterController.enabled = false;
+                    Vector3 playerPos = playerRoot.position;
+                    playerPos.y = _startPlayerY;
+                    playerRoot.position = playerPos;
+                    _characterController.enabled = true;
+                }
+                else
+                {
+                    Vector3 playerPos = playerRoot.position;
+                    playerPos.y = _startPlayerY;
+                    playerRoot.position = playerPos;
+                }
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DepthVerticalMover] Reset to start Y={_startDigAreaY:F2}");
+            }
+        }
+
+        /// <summary>
+        /// Get the current world Y position for a given depth.
+        /// </summary>
+        public float GetWorldYAtDepth(float depth)
+        {
+            return _startDigAreaY - (depth * worldUnitsPerMeter);
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (digAreaRoot == null) return;
+
+            // Draw start position
+            Gizmos.color = Color.green;
+            Vector3 startPos = new Vector3(digAreaRoot.position.x, _startDigAreaY, digAreaRoot.position.z);
+            Gizmos.DrawWireSphere(startPos, 0.5f);
+
+            // Draw current target
+            Gizmos.color = Color.yellow;
+            Vector3 targetPos = new Vector3(digAreaRoot.position.x, _targetY, digAreaRoot.position.z);
+            Gizmos.DrawWireSphere(targetPos, 0.5f);
+
+            // Draw line showing descent path
+            Gizmos.color = Color.cyan;
+            Gizmos.DrawLine(startPos, targetPos);
+
+            // Draw max depth position
+            if (DepthManager.Instance != null)
+            {
+                float maxY = _startDigAreaY - (DepthManager.Instance.MaxDepth * worldUnitsPerMeter);
+                Gizmos.color = Color.red;
+                Vector3 maxPos = new Vector3(digAreaRoot.position.x, maxY, digAreaRoot.position.z);
+                Gizmos.DrawWireSphere(maxPos, 0.3f);
+                Gizmos.DrawLine(targetPos, maxPos);
+            }
+        }
+    }
+}

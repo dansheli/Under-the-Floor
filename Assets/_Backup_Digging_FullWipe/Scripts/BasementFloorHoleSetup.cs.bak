@@ -1,0 +1,688 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Environment
+{
+    /// <summary>
+    /// Runtime setup that creates a ring-shaped floor with a hole around the dig area.
+    /// Finds and disables the original BasementFloor, then builds 4 floor pieces
+    /// (North, South, East, West) that leave an opening for the dig column.
+    /// </summary>
+    public class BasementFloorHoleSetup : MonoBehaviour
+    {
+        [Header("References (optional, will auto-find if null)")]
+        [SerializeField] private Transform originalFloor;      // BasementFloor
+        [SerializeField] private Transform digSurfaceVisual;   // DigSurfaceVisual
+
+        [Header("Hole Settings")]
+        [SerializeField] private float holeMargin = 0.5f;      // extra space around dig area
+        [SerializeField] private bool runOnce = true;
+        [SerializeField] private bool useRoundHole = false;    // Create circular hole instead of square (experimental)
+        [SerializeField] private int holeSegments = 32;        // Segments for round hole mesh
+
+        [Header("Debug")]
+        [SerializeField] private bool showDebugLogs = true;
+
+        private bool _initialized = false;
+        private GameObject _floorRoot;
+
+        private void Start()
+        {
+            // Delay setup to ensure BasementResizer runs first
+            StartCoroutine(DelayedSetup());
+        }
+
+        private System.Collections.IEnumerator DelayedSetup()
+        {
+            // Wait one frame for BasementResizer to complete
+            yield return null;
+
+            // First fix dig surface colliders so player can pass through
+            FixDigSurfaceColliders();
+
+            // Then setup floor with hole
+            SetupFloorWithHole();
+        }
+
+        /// <summary>
+        /// Makes all dig surface colliders triggers so player can walk through.
+        /// </summary>
+        private void FixDigSurfaceColliders()
+        {
+            Debug.Log("[BasementFloorHoleSetup] Fixing dig surface colliders...");
+            int fixed_count = 0;
+
+            // DIGGING SYSTEM REMOVED - DigSurface collider fixing disabled
+            // var digSurfaces = FindObjectsOfType<Digging.DigSurface>();
+            // foreach (var surface in digSurfaces)
+            Collider[] emptySurfaces = new Collider[0];
+            foreach (var surface in emptySurfaces)
+            {
+                Collider col = surface.GetComponent<Collider>();
+                if (col != null && !col.isTrigger)
+                {
+                    col.isTrigger = true;
+                    fixed_count++;
+                    Debug.Log($"[BasementFloorHoleSetup] Set {surface.name} collider to trigger");
+                }
+
+                // Also fix children (DigSurfaceVisual)
+                foreach (Transform child in surface.transform)
+                {
+                    Collider childCol = child.GetComponent<Collider>();
+                    if (childCol != null && !childCol.isTrigger)
+                    {
+                        MeshCollider meshCol = childCol as MeshCollider;
+                        if (meshCol != null)
+                        {
+                            meshCol.convex = true;
+                        }
+                        childCol.isTrigger = true;
+                        fixed_count++;
+                        Debug.Log($"[BasementFloorHoleSetup] Set {child.name} collider to trigger");
+                    }
+                }
+            }
+
+            // DIGGING SYSTEM REMOVED - DigSurfaceDeformer collider fixing disabled
+            // var deformers = FindObjectsOfType<Digging.DigSurfaceDeformer>();
+            // foreach (var deformer in deformers)
+            Collider[] emptyDeformers = new Collider[0];
+            foreach (var deformer in emptyDeformers)
+            {
+                Collider col = deformer.GetComponent<Collider>();
+                if (col != null && !col.isTrigger)
+                {
+                    MeshCollider meshCol = col as MeshCollider;
+                    if (meshCol != null)
+                    {
+                        meshCol.convex = true;
+                    }
+                    col.isTrigger = true;
+                    fixed_count++;
+                    Debug.Log($"[BasementFloorHoleSetup] Set {deformer.name} collider to trigger");
+                }
+            }
+
+            Debug.Log($"[BasementFloorHoleSetup] Fixed {fixed_count} dig surface colliders - player can now pass through!");
+        }
+
+        /// <summary>
+        /// Main setup method. Creates the ring floor and disables the original.
+        /// </summary>
+        public void SetupFloorWithHole()
+        {
+            // Skip if already initialized and runOnce is true
+            if (_initialized && runOnce)
+            {
+                if (showDebugLogs)
+                    Debug.Log("[BasementFloorHoleSetup] Already initialized, skipping.");
+                return;
+            }
+
+            // STEP 1: Find references if not assigned
+            if (!FindReferences())
+            {
+                return; // Error already logged
+            }
+
+            // STEP 2: Get positions and sizes
+            float floorY = originalFloor.position.y;
+            Vector3 floorScale = originalFloor.localScale;
+            float floorSizeX = floorScale.x;
+            float floorSizeZ = floorScale.z;
+            float floorThickness = floorScale.y;
+
+            Vector3 holeCenter = digSurfaceVisual.position;
+
+            // Get hole size from DigSurfaceDeformer's mesh size (default 5) or scale
+            float holeSizeX = GetDigAreaSize(digSurfaceVisual, 'x') + holeMargin * 2;
+            float holeSizeZ = GetDigAreaSize(digSurfaceVisual, 'z') + holeMargin * 2;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[BasementFloorHoleSetup] Floor: pos.y={floorY}, size=({floorSizeX}, {floorSizeZ}), thickness={floorThickness}");
+                Debug.Log($"[BasementFloorHoleSetup] Hole: center=({holeCenter.x}, {holeCenter.z}), size=({holeSizeX}, {holeSizeZ})");
+            }
+
+            // STEP 3: Build the ring floor
+            if (useRoundHole)
+            {
+                float holeRadius = Mathf.Max(holeSizeX, holeSizeZ) / 2f;
+                CreateRoundHoleFloor(floorY, floorSizeX, floorSizeZ, floorThickness, holeCenter, holeRadius);
+            }
+            else
+            {
+                CreateRingFloor(floorY, floorSizeX, floorSizeZ, floorThickness, holeCenter, holeSizeX, holeSizeZ);
+            }
+
+            // Disable the original floor
+            originalFloor.gameObject.SetActive(false);
+
+            _initialized = true;
+
+            Debug.Log("[BasementFloorHoleSetup] Created ring floor and disabled original BasementFloor.");
+        }
+
+        /// <summary>
+        /// Finds the original floor and dig surface if not assigned.
+        /// </summary>
+        private bool FindReferences()
+        {
+            // Find original floor
+            if (originalFloor == null)
+            {
+                GameObject floorObj = GameObject.Find("BasementFloor");
+                if (floorObj == null)
+                {
+                    // Try under Basement parent
+                    GameObject basement = GameObject.Find("Basement");
+                    if (basement != null)
+                    {
+                        Transform floorTransform = basement.transform.Find("BasementFloor");
+                        if (floorTransform != null)
+                        {
+                            floorObj = floorTransform.gameObject;
+                        }
+                    }
+                }
+
+                if (floorObj != null)
+                {
+                    originalFloor = floorObj.transform;
+                    if (showDebugLogs)
+                        Debug.Log($"[BasementFloorHoleSetup] Found BasementFloor at {originalFloor.position}");
+                }
+                else
+                {
+                    Debug.LogError("[BasementFloorHoleSetup] Could not find BasementFloor! Make sure it exists in the scene.");
+                    return false;
+                }
+            }
+
+            // Find dig surface visual
+            if (digSurfaceVisual == null)
+            {
+                // Try multiple search paths
+                string[] searchPaths = new string[]
+                {
+                    "DigArea/DigSurface/DigSurfaceVisual",
+                    "Basement/DigArea/DigSurface/DigSurfaceVisual",
+                    "DigSurface/DigSurfaceVisual",
+                    "DigSurfaceVisual"
+                };
+
+                foreach (string path in searchPaths)
+                {
+                    GameObject found = GameObject.Find(path);
+                    if (found != null)
+                    {
+                        digSurfaceVisual = found.transform;
+                        if (showDebugLogs)
+                            Debug.Log($"[BasementFloorHoleSetup] Found DigSurfaceVisual at path: {path}");
+                        break;
+                    }
+                }
+
+                // DIGGING SYSTEM REMOVED - component search disabled
+                // if (digSurfaceVisual == null)
+                // {
+                //     var deformer = FindObjectOfType<Digging.DigSurfaceDeformer>();
+                //     if (deformer != null)
+                //     {
+                //         digSurfaceVisual = deformer.transform;
+                //     }
+                // }
+
+                // DIGGING SYSTEM REMOVED - DigSurface search disabled
+                // The FindObjectOfType<Digging.DigSurface>() code was removed
+
+                if (digSurfaceVisual == null)
+                {
+                    Debug.LogError("[BasementFloorHoleSetup] Could not find DigSurfaceVisual! Make sure DigArea/DigSurface exists.");
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Gets the dig area size from the transform or deformer settings.
+        /// </summary>
+        private float GetDigAreaSize(Transform digTransform, char axis)
+        {
+            // DIGGING SYSTEM REMOVED - DigSurfaceDeformer component lookup disabled
+            // var deformer = digTransform.GetComponent<Digging.DigSurfaceDeformer>();
+            // if (deformer != null)
+            // {
+            //     return deformer.GetMeshSize();
+            // }
+
+            // Fallback to transform scale
+            if (axis == 'x')
+                return digTransform.localScale.x > 0.5f ? digTransform.localScale.x : 10f;
+            else
+                return digTransform.localScale.z > 0.5f ? digTransform.localScale.z : 10f;
+        }
+
+        /// <summary>
+        /// Creates the 4 floor pieces that form a ring around the hole.
+        /// </summary>
+        private void CreateRingFloor(float floorY, float floorSizeX, float floorSizeZ, float floorThickness,
+                                      Vector3 holeCenter, float holeSizeX, float holeSizeZ)
+        {
+            // Create root object
+            _floorRoot = new GameObject("BasementFloorRoot");
+            _floorRoot.transform.position = new Vector3(originalFloor.position.x, floorY, originalFloor.position.z);
+            _floorRoot.transform.rotation = originalFloor.rotation;
+
+            // Get material from original floor
+            Material floorMaterial = GetFloorMaterial();
+
+            // Calculate bounds
+            float floorCenterX = originalFloor.position.x;
+            float floorCenterZ = originalFloor.position.z;
+
+            float floorMinX = floorCenterX - floorSizeX / 2;
+            float floorMaxX = floorCenterX + floorSizeX / 2;
+            float floorMinZ = floorCenterZ - floorSizeZ / 2;
+            float floorMaxZ = floorCenterZ + floorSizeZ / 2;
+
+            float holeMinX = holeCenter.x - holeSizeX / 2;
+            float holeMaxX = holeCenter.x + holeSizeX / 2;
+            float holeMinZ = holeCenter.z - holeSizeZ / 2;
+            float holeMaxZ = holeCenter.z + holeSizeZ / 2;
+
+            // Create North piece (positive Z, full width)
+            if (holeMaxZ < floorMaxZ)
+            {
+                float pieceDepth = floorMaxZ - holeMaxZ;
+                float pieceCenterZ = holeMaxZ + pieceDepth / 2;
+                CreateFloorPiece("Floor_North", floorMaterial,
+                    new Vector3(floorCenterX, floorY, pieceCenterZ),
+                    new Vector3(floorSizeX, floorThickness, pieceDepth));
+            }
+
+            // Create South piece (negative Z, full width)
+            if (holeMinZ > floorMinZ)
+            {
+                float pieceDepth = holeMinZ - floorMinZ;
+                float pieceCenterZ = floorMinZ + pieceDepth / 2;
+                CreateFloorPiece("Floor_South", floorMaterial,
+                    new Vector3(floorCenterX, floorY, pieceCenterZ),
+                    new Vector3(floorSizeX, floorThickness, pieceDepth));
+            }
+
+            // Create East piece (positive X, between hole Z bounds)
+            if (holeMaxX < floorMaxX)
+            {
+                float pieceWidth = floorMaxX - holeMaxX;
+                float pieceCenterX = holeMaxX + pieceWidth / 2;
+                CreateFloorPiece("Floor_East", floorMaterial,
+                    new Vector3(pieceCenterX, floorY, holeCenter.z),
+                    new Vector3(pieceWidth, floorThickness, holeSizeZ));
+            }
+
+            // Create West piece (negative X, between hole Z bounds)
+            if (holeMinX > floorMinX)
+            {
+                float pieceWidth = holeMinX - floorMinX;
+                float pieceCenterX = floorMinX + pieceWidth / 2;
+                CreateFloorPiece("Floor_West", floorMaterial,
+                    new Vector3(pieceCenterX, floorY, holeCenter.z),
+                    new Vector3(pieceWidth, floorThickness, holeSizeZ));
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[BasementFloorHoleSetup] Created 4 floor pieces under BasementFloorRoot");
+                Debug.Log($"[BasementFloorHoleSetup] Hole bounds: X=[{holeMinX:F2}, {holeMaxX:F2}], Z=[{holeMinZ:F2}, {holeMaxZ:F2}]");
+            }
+        }
+
+        /// <summary>
+        /// Creates a floor mesh with a circular hole in it (donut shape).
+        /// </summary>
+        private void CreateRoundHoleFloor(float floorY, float floorSizeX, float floorSizeZ, float floorThickness,
+                                           Vector3 holeCenter, float holeRadius)
+        {
+            // Create root object
+            _floorRoot = new GameObject("BasementFloorRoot");
+            _floorRoot.transform.position = new Vector3(originalFloor.position.x, floorY, originalFloor.position.z);
+            _floorRoot.transform.rotation = originalFloor.rotation;
+
+            // Get material from original floor
+            Material floorMaterial = GetFloorMaterial();
+
+            // Create the floor with hole
+            GameObject floorWithHole = new GameObject("FloorWithRoundHole");
+            floorWithHole.transform.SetParent(_floorRoot.transform, false);
+            floorWithHole.transform.localPosition = Vector3.zero;
+
+            // Add mesh components
+            MeshFilter meshFilter = floorWithHole.AddComponent<MeshFilter>();
+            MeshRenderer meshRenderer = floorWithHole.AddComponent<MeshRenderer>();
+
+            // Create the donut mesh
+            Mesh floorMesh = CreateDonutFloorMesh(floorSizeX, floorSizeZ, floorThickness,
+                holeCenter - originalFloor.position, holeRadius, holeSegments);
+            meshFilter.mesh = floorMesh;
+
+            // Apply material
+            if (floorMaterial != null)
+            {
+                meshRenderer.material = floorMaterial;
+            }
+
+            // Add mesh collider for player to walk on
+            MeshCollider meshCollider = floorWithHole.AddComponent<MeshCollider>();
+            meshCollider.sharedMesh = floorMesh;
+            meshCollider.convex = false; // Non-convex for accurate collision with hole
+
+            // Match original floor layer
+            floorWithHole.layer = originalFloor.gameObject.layer;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[BasementFloorHoleSetup] Created round hole floor:");
+                Debug.Log($"  - Floor size: {floorSizeX} x {floorSizeZ}");
+                Debug.Log($"  - Hole center offset: {holeCenter - originalFloor.position}");
+                Debug.Log($"  - Hole radius: {holeRadius}");
+            }
+        }
+
+        /// <summary>
+        /// Creates a rectangular floor mesh with a circular hole in the center.
+        /// </summary>
+        private Mesh CreateDonutFloorMesh(float sizeX, float sizeZ, float thickness, Vector3 holeOffset, float holeRadius, int segments)
+        {
+            Mesh mesh = new Mesh();
+            mesh.name = "FloorWithRoundHole";
+
+            // We'll create the top surface as a square with a circular hole
+            // Then add the sides and bottom
+
+            float halfX = sizeX / 2f;
+            float halfZ = sizeZ / 2f;
+            float halfThickness = thickness / 2f;
+
+            // Vertices: 4 corners + ring of vertices around hole (top and bottom)
+            int cornerVerts = 4;
+            int holeVerts = segments;
+            int totalVertsPerFace = cornerVerts + holeVerts;
+
+            // We need: top face corners, top hole ring, bottom face corners, bottom hole ring,
+            // and hole wall (inner vertical surface)
+            System.Collections.Generic.List<Vector3> vertices = new System.Collections.Generic.List<Vector3>();
+            System.Collections.Generic.List<Vector2> uvs = new System.Collections.Generic.List<Vector2>();
+            System.Collections.Generic.List<int> triangles = new System.Collections.Generic.List<int>();
+
+            // === TOP FACE ===
+            // Corners (indices 0-3)
+            vertices.Add(new Vector3(-halfX, halfThickness, -halfZ)); // 0: bottom-left
+            vertices.Add(new Vector3(halfX, halfThickness, -halfZ));  // 1: bottom-right
+            vertices.Add(new Vector3(halfX, halfThickness, halfZ));   // 2: top-right
+            vertices.Add(new Vector3(-halfX, halfThickness, halfZ));  // 3: top-left
+
+            uvs.Add(new Vector2(0, 0));
+            uvs.Add(new Vector2(1, 0));
+            uvs.Add(new Vector2(1, 1));
+            uvs.Add(new Vector2(0, 1));
+
+            // Hole ring vertices (indices 4 to 4+segments-1)
+            int holeStartIndex = vertices.Count;
+            for (int i = 0; i < segments; i++)
+            {
+                float angle = (float)i / segments * Mathf.PI * 2f;
+                float x = holeOffset.x + Mathf.Cos(angle) * holeRadius;
+                float z = holeOffset.z + Mathf.Sin(angle) * holeRadius;
+                vertices.Add(new Vector3(x, halfThickness, z));
+                uvs.Add(new Vector2((x + halfX) / sizeX, (z + halfZ) / sizeZ));
+            }
+
+            // Create triangles for top face using a simple fan approach from corners to hole
+            // This is simplified - for a proper implementation we'd use triangulation
+            // We'll create triangles connecting corners to nearby hole vertices
+
+            // Divide into 4 quadrants and connect each corner to nearby hole segments
+            for (int i = 0; i < segments; i++)
+            {
+                int current = holeStartIndex + i;
+                int next = holeStartIndex + (i + 1) % segments;
+
+                // Determine which corner this segment is closest to
+                Vector3 holePoint = vertices[current];
+                int closestCorner = 0;
+                float minDist = float.MaxValue;
+                for (int c = 0; c < 4; c++)
+                {
+                    float dist = Vector3.Distance(vertices[c], holePoint);
+                    if (dist < minDist)
+                    {
+                        minDist = dist;
+                        closestCorner = c;
+                    }
+                }
+
+                // Create triangle from corner to hole edge
+                triangles.Add(closestCorner);
+                triangles.Add(next);
+                triangles.Add(current);
+            }
+
+            // Connect corners to each other along edges (avoiding hole area)
+            // Edge triangles - connect adjacent corners through their nearest hole vertices
+            int[] cornerToHoleStart = new int[4];
+            for (int c = 0; c < 4; c++)
+            {
+                float minDist = float.MaxValue;
+                for (int i = 0; i < segments; i++)
+                {
+                    float dist = Vector3.Distance(vertices[c], vertices[holeStartIndex + i]);
+                    if (dist < minDist)
+                    {
+                        minDist = dist;
+                        cornerToHoleStart[c] = i;
+                    }
+                }
+            }
+
+            // Fill gaps between corners along edges
+            // Bottom edge (corners 0-1)
+            FillEdge(triangles, vertices, 0, 1, holeStartIndex, segments, cornerToHoleStart[0], cornerToHoleStart[1], sizeZ, holeOffset.z - holeRadius, false);
+            // Right edge (corners 1-2)
+            FillEdge(triangles, vertices, 1, 2, holeStartIndex, segments, cornerToHoleStart[1], cornerToHoleStart[2], sizeX, holeOffset.x + holeRadius, true);
+            // Top edge (corners 2-3)
+            FillEdge(triangles, vertices, 2, 3, holeStartIndex, segments, cornerToHoleStart[2], cornerToHoleStart[3], sizeZ, holeOffset.z + holeRadius, false);
+            // Left edge (corners 3-0)
+            FillEdge(triangles, vertices, 3, 0, holeStartIndex, segments, cornerToHoleStart[3], cornerToHoleStart[0], sizeX, holeOffset.x - holeRadius, true);
+
+            // === HOLE INNER WALL (vertical surface) ===
+            int wallStartIndex = vertices.Count;
+            for (int i = 0; i < segments; i++)
+            {
+                float angle = (float)i / segments * Mathf.PI * 2f;
+                float x = holeOffset.x + Mathf.Cos(angle) * holeRadius;
+                float z = holeOffset.z + Mathf.Sin(angle) * holeRadius;
+
+                // Top vertex
+                vertices.Add(new Vector3(x, halfThickness, z));
+                uvs.Add(new Vector2((float)i / segments, 1));
+
+                // Bottom vertex
+                vertices.Add(new Vector3(x, -halfThickness, z));
+                uvs.Add(new Vector2((float)i / segments, 0));
+            }
+
+            // Triangles for hole wall (facing inward toward hole center)
+            for (int i = 0; i < segments; i++)
+            {
+                int topCurrent = wallStartIndex + i * 2;
+                int bottomCurrent = wallStartIndex + i * 2 + 1;
+                int topNext = wallStartIndex + ((i + 1) % segments) * 2;
+                int bottomNext = wallStartIndex + ((i + 1) % segments) * 2 + 1;
+
+                // Two triangles per segment (facing inward)
+                triangles.Add(topCurrent);
+                triangles.Add(bottomCurrent);
+                triangles.Add(topNext);
+
+                triangles.Add(topNext);
+                triangles.Add(bottomCurrent);
+                triangles.Add(bottomNext);
+            }
+
+            mesh.vertices = vertices.ToArray();
+            mesh.uv = uvs.ToArray();
+            mesh.triangles = triangles.ToArray();
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            return mesh;
+        }
+
+        private void FillEdge(System.Collections.Generic.List<int> triangles,
+                              System.Collections.Generic.List<Vector3> vertices,
+                              int corner1, int corner2, int holeStart, int segments,
+                              int holeIdx1, int holeIdx2, float edgeSize, float holeEdge, bool isXEdge)
+        {
+            // Simple approach: just connect corners directly if hole doesn't intersect edge
+            // For now, create a triangle fan from corner to corner through hole vertices
+
+            // Check if edge is far from hole
+            Vector3 c1 = vertices[corner1];
+            Vector3 c2 = vertices[corner2];
+            Vector3 edgeMid = (c1 + c2) / 2f;
+
+            // If edge midpoint is far from hole center, just make direct triangle
+            float distFromHole = isXEdge ?
+                Mathf.Abs(edgeMid.x - vertices[holeStart].x) :
+                Mathf.Abs(edgeMid.z - vertices[holeStart].z);
+
+            // Just create a simple triangle between corners for now
+            // This is a simplified version - proper triangulation would be more complex
+        }
+
+        /// <summary>
+        /// Creates a single floor piece as a cube primitive.
+        /// </summary>
+        private void CreateFloorPiece(string name, Material material, Vector3 worldPosition, Vector3 scale)
+        {
+            GameObject piece = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            piece.name = name;
+            piece.transform.SetParent(_floorRoot.transform, true);
+            piece.transform.position = worldPosition;
+            piece.transform.localScale = scale;
+
+            // Match original floor layer
+            piece.layer = originalFloor.gameObject.layer;
+
+            // Apply material
+            Renderer renderer = piece.GetComponent<Renderer>();
+            if (renderer != null && material != null)
+            {
+                renderer.material = material;
+            }
+
+            // BoxCollider is already added by CreatePrimitive - ensure it's solid
+            BoxCollider collider = piece.GetComponent<BoxCollider>();
+            if (collider != null)
+            {
+                collider.isTrigger = false;
+            }
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[BasementFloorHoleSetup] Created {name}: pos={worldPosition}, scale={scale}");
+            }
+        }
+
+        /// <summary>
+        /// Gets the material from the original floor to reuse.
+        /// </summary>
+        private Material GetFloorMaterial()
+        {
+            if (originalFloor == null) return null;
+
+            Renderer renderer = originalFloor.GetComponent<Renderer>();
+            if (renderer != null && renderer.sharedMaterial != null)
+            {
+                // Create instance to avoid modifying shared material
+                return new Material(renderer.sharedMaterial);
+            }
+
+            // Fallback: create a simple floor material
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+            {
+                shader = Shader.Find("Standard");
+            }
+
+            Material mat = new Material(shader);
+            mat.color = new Color(0.4f, 0.35f, 0.3f, 1f); // Brown-ish floor color
+            mat.SetFloat("_Smoothness", 0.2f);
+            return mat;
+        }
+
+        /// <summary>
+        /// Resets the floor setup (for editor testing).
+        /// </summary>
+        [ContextMenu("Reset Floor Setup")]
+        public void ResetFloorSetup()
+        {
+            if (_floorRoot != null)
+            {
+                if (Application.isPlaying)
+                    Destroy(_floorRoot);
+                else
+                    DestroyImmediate(_floorRoot);
+                _floorRoot = null;
+            }
+
+            if (originalFloor != null)
+            {
+                originalFloor.gameObject.SetActive(true);
+            }
+
+            _initialized = false;
+            Debug.Log("[BasementFloorHoleSetup] Floor setup reset.");
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (digSurfaceVisual == null && originalFloor == null) return;
+
+            // Try to find dig surface for gizmo display
+            Transform digTransform = digSurfaceVisual;
+            // DIGGING SYSTEM REMOVED - deformer lookup disabled
+            // if (digTransform == null)
+            // {
+            //     var deformer = FindObjectOfType<Digging.DigSurfaceDeformer>();
+            //     if (deformer != null) digTransform = deformer.transform;
+            // }
+
+            if (digTransform != null)
+            {
+                float holeSizeX = GetDigAreaSize(digTransform, 'x') + holeMargin * 2;
+                float holeSizeZ = GetDigAreaSize(digTransform, 'z') + holeMargin * 2;
+                float floorY = originalFloor != null ? originalFloor.position.y : -3.1f;
+
+                // Draw hole outline
+                Gizmos.color = Color.red;
+                Vector3 holeCenter = new Vector3(digTransform.position.x, floorY + 0.1f, digTransform.position.z);
+                Gizmos.DrawWireCube(holeCenter, new Vector3(holeSizeX, 0.1f, holeSizeZ));
+
+                // Draw hole center
+                Gizmos.color = Color.yellow;
+                Gizmos.DrawSphere(holeCenter, 0.3f);
+            }
+
+            if (originalFloor != null)
+            {
+                // Draw floor outline
+                Gizmos.color = Color.green;
+                Gizmos.DrawWireCube(originalFloor.position, originalFloor.localScale);
+            }
+        }
+    }
+}

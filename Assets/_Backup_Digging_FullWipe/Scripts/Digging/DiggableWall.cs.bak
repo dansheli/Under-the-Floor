@@ -1,0 +1,170 @@
+using UnityEngine;
+using System.Collections;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// A simple diggable wall component for shaft walls.
+    /// Implements IDiggable so wall hits are properly detected.
+    /// Wall digs do NOT affect global depth (returns 0).
+    /// </summary>
+    [RequireComponent(typeof(Collider))]
+    public class DiggableWall : MonoBehaviour, IDiggable
+    {
+        [Header("Wall Settings")]
+        [SerializeField] private bool showDebugLogs = true;
+        [SerializeField] private bool createDigMarkers = false;
+        [SerializeField] private float markerSize = 0.3f;
+        [SerializeField] private Color markerColor = new Color(0.3f, 0.2f, 0.1f);
+
+        [Header("Visual Feedback")]
+        [SerializeField] private bool flashOnDig = true;
+        [SerializeField] private float flashDuration = 0.1f;
+
+        private MeshRenderer _meshRenderer;
+        private Material _originalMaterial;
+        private Color _originalColor;
+        private bool _isInitialized = false;
+        private int _digCount = 0;
+
+        // IDiggable implementation
+        public bool IsInitialized => _isInitialized;
+        public DiggableType DiggableType => DiggableType.Wall;
+
+        private void Awake()
+        {
+            _meshRenderer = GetComponent<MeshRenderer>();
+            if (_meshRenderer != null && _meshRenderer.material != null)
+            {
+                _originalMaterial = _meshRenderer.material;
+                _originalColor = _originalMaterial.color;
+            }
+        }
+
+        private void Start()
+        {
+            Initialize();
+        }
+
+        public void Initialize()
+        {
+            if (_isInitialized) return;
+
+            // Ensure we have a collider
+            Collider col = GetComponent<Collider>();
+            if (col == null)
+            {
+                Debug.LogWarning($"[DiggableWall] {gameObject.name} has no collider!");
+                return;
+            }
+
+            _isInitialized = true;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DiggableWall] Initialized on {gameObject.name}");
+            }
+        }
+
+        /// <summary>
+        /// Apply a dig at the specified world position.
+        /// For walls, this doesn't affect global depth - returns 0.
+        /// </summary>
+        public float ApplyDig(Vector3 worldHitPoint, float strength = 1f)
+        {
+            if (!_isInitialized)
+            {
+                Debug.LogWarning($"[DiggableWall] {gameObject.name} not initialized!");
+                return 0f;
+            }
+
+            _digCount++;
+
+            if (showDebugLogs)
+            {
+                Debug.Log($"[DiggableWall] WALL DIG on {gameObject.name} at {worldHitPoint}");
+                Debug.Log($"  Total wall digs: {_digCount}");
+            }
+
+            // Create visual marker at dig point
+            if (createDigMarkers)
+            {
+                CreateDigMarker(worldHitPoint);
+            }
+
+            // Flash the wall material
+            if (flashOnDig && _meshRenderer != null)
+            {
+                StartCoroutine(FlashWall());
+            }
+
+            // Wall digs don't affect global depth
+            return 0f;
+        }
+
+        private void CreateDigMarker(Vector3 position)
+        {
+            // Create a small sphere to mark the dig location
+            GameObject marker = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            marker.name = $"WallDigMarker_{_digCount}";
+            marker.transform.position = position;
+            marker.transform.localScale = Vector3.one * markerSize;
+            marker.transform.SetParent(transform);
+
+            // Remove collider from marker
+            Collider markerCol = marker.GetComponent<Collider>();
+            if (markerCol != null)
+            {
+                Destroy(markerCol);
+            }
+
+            // Set material color
+            MeshRenderer mr = marker.GetComponent<MeshRenderer>();
+            if (mr != null)
+            {
+                mr.material.color = markerColor;
+            }
+        }
+
+        private IEnumerator FlashWall()
+        {
+            if (_meshRenderer != null && _meshRenderer.material != null)
+            {
+                // Flash to lighter color
+                _meshRenderer.material.color = _originalColor * 1.5f;
+
+                yield return new WaitForSeconds(flashDuration);
+
+                // Restore original color
+                _meshRenderer.material.color = _originalColor;
+            }
+        }
+
+        /// <summary>
+        /// Get total number of digs on this wall.
+        /// </summary>
+        public int GetDigCount()
+        {
+            return _digCount;
+        }
+
+        /// <summary>
+        /// Reset dig count.
+        /// </summary>
+        public void ResetDigCount()
+        {
+            _digCount = 0;
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw wall bounds
+            Collider col = GetComponent<Collider>();
+            if (col != null)
+            {
+                Gizmos.color = Color.cyan;
+                Gizmos.DrawWireCube(col.bounds.center, col.bounds.size);
+            }
+        }
+    }
+}

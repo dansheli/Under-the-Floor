@@ -1,0 +1,334 @@
+using UnityEngine;
+using UnityEngine.Events;
+using System.Collections.Generic;
+using UnderTheFloor.Managers;
+using UnderTheFloor.Audio;
+using UnderTheFloor.Story;
+
+namespace UnderTheFloor.Underground
+{
+    public class UndergroundLayerManager : MonoBehaviour
+    {
+        [Header("Layer Configuration")]
+        [SerializeField] private List<UndergroundLayer> layers = new List<UndergroundLayer>();
+
+        [Header("Default Layer Data (if no ScriptableObjects)")]
+        [SerializeField] private bool useDefaultLayers = true;
+
+        [Header("Events")]
+        public UnityEvent<UndergroundLayer> OnLayerEntered;
+        public UnityEvent<UndergroundLayer, UndergroundLayer> OnLayerTransition;
+
+        public static UndergroundLayerManager Instance { get; private set; }
+
+        private UndergroundLayer currentLayer;
+        private DepthManager depthManager;
+        private AudioManager audioManager;
+        private StoryManager storyManager;
+
+        public UndergroundLayer CurrentLayer => currentLayer;
+        public IReadOnlyList<UndergroundLayer> Layers => layers;
+
+        private void Awake()
+        {
+            if (Instance == null)
+            {
+                Instance = this;
+
+                // DontDestroyOnLoad only works on root GameObjects
+                if (transform.parent != null)
+                {
+                    transform.SetParent(null);
+                }
+                DontDestroyOnLoad(gameObject);
+
+                if (useDefaultLayers && (layers == null || layers.Count == 0))
+                {
+                    CreateDefaultLayers();
+                }
+            }
+            else
+            {
+                Destroy(gameObject);
+            }
+        }
+
+        private void Start()
+        {
+            depthManager = DepthManager.Instance;
+            audioManager = AudioManager.Instance;
+            storyManager = StoryManager.Instance;
+
+            if (depthManager != null)
+            {
+                depthManager.OnDepthChanged.AddListener(OnDepthChanged);
+
+                // Initialize current layer
+                UpdateCurrentLayer(depthManager.CurrentDepth);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (depthManager != null)
+            {
+                depthManager.OnDepthChanged.RemoveListener(OnDepthChanged);
+            }
+        }
+
+        private void CreateDefaultLayers()
+        {
+            layers = new List<UndergroundLayer>();
+
+            // Layer 1: Soil (0-10m)
+            var soil = ScriptableObject.CreateInstance<UndergroundLayer>();
+            soil.layerName = "Soil";
+            soil.layerIndex = 1;
+            soil.depthRangeMin = 0f;
+            soil.depthRangeMax = 10f;
+            soil.ambientColor = new Color(0.6f, 0.5f, 0.4f);
+            soil.fogColor = new Color(0.3f, 0.25f, 0.2f);
+            soil.fogDensity = 0.01f;
+            soil.lightIntensity = 0.9f;
+            soil.resourceChances = new List<LayerResourceChance>
+            {
+                new LayerResourceChance { resourceType = ResourceType.Dirt, spawnChance = 0.8f },
+                new LayerResourceChance { resourceType = ResourceType.Clay, spawnChance = 0.15f },
+                new LayerResourceChance { resourceType = ResourceType.Coal, spawnChance = 0.05f }
+            };
+            layers.Add(soil);
+
+            // Layer 2: Clay (10-20m)
+            var clay = ScriptableObject.CreateInstance<UndergroundLayer>();
+            clay.layerName = "Clay";
+            clay.layerIndex = 2;
+            clay.depthRangeMin = 10f;
+            clay.depthRangeMax = 20f;
+            clay.ambientColor = new Color(0.5f, 0.4f, 0.35f);
+            clay.fogColor = new Color(0.25f, 0.2f, 0.18f);
+            clay.fogDensity = 0.02f;
+            clay.lightIntensity = 0.75f;
+            clay.resourceChances = new List<LayerResourceChance>
+            {
+                new LayerResourceChance { resourceType = ResourceType.Clay, spawnChance = 0.6f },
+                new LayerResourceChance { resourceType = ResourceType.Dirt, spawnChance = 0.2f },
+                new LayerResourceChance { resourceType = ResourceType.Coal, spawnChance = 0.15f },
+                new LayerResourceChance { resourceType = ResourceType.IronOre, spawnChance = 0.05f }
+            };
+            layers.Add(clay);
+
+            // Layer 3: Rock & Coal (20-35m)
+            var rock = ScriptableObject.CreateInstance<UndergroundLayer>();
+            rock.layerName = "Rock & Coal";
+            rock.layerIndex = 3;
+            rock.depthRangeMin = 20f;
+            rock.depthRangeMax = 35f;
+            rock.ambientColor = new Color(0.35f, 0.32f, 0.3f);
+            rock.fogColor = new Color(0.15f, 0.13f, 0.12f);
+            rock.fogDensity = 0.035f;
+            rock.lightIntensity = 0.55f;
+            rock.resourceChances = new List<LayerResourceChance>
+            {
+                new LayerResourceChance { resourceType = ResourceType.Coal, spawnChance = 0.4f },
+                new LayerResourceChance { resourceType = ResourceType.IronOre, spawnChance = 0.25f },
+                new LayerResourceChance { resourceType = ResourceType.Copper, spawnChance = 0.2f },
+                new LayerResourceChance { resourceType = ResourceType.Clay, spawnChance = 0.1f },
+                new LayerResourceChance { resourceType = ResourceType.Silver, spawnChance = 0.05f }
+            };
+            layers.Add(rock);
+
+            // Layer 4: Metal Deposits (35-45m)
+            var metal = ScriptableObject.CreateInstance<UndergroundLayer>();
+            metal.layerName = "Metal Deposits";
+            metal.layerIndex = 4;
+            metal.depthRangeMin = 35f;
+            metal.depthRangeMax = 45f;
+            metal.ambientColor = new Color(0.25f, 0.22f, 0.25f);
+            metal.fogColor = new Color(0.1f, 0.08f, 0.1f);
+            metal.fogDensity = 0.05f;
+            metal.lightIntensity = 0.4f;
+            metal.resourceChances = new List<LayerResourceChance>
+            {
+                new LayerResourceChance { resourceType = ResourceType.IronOre, spawnChance = 0.35f },
+                new LayerResourceChance { resourceType = ResourceType.Copper, spawnChance = 0.3f },
+                new LayerResourceChance { resourceType = ResourceType.Silver, spawnChance = 0.2f },
+                new LayerResourceChance { resourceType = ResourceType.Gold, spawnChance = 0.1f },
+                new LayerResourceChance { resourceType = ResourceType.Coal, spawnChance = 0.05f }
+            };
+            layers.Add(metal);
+
+            // Layer 5: Ancient Ruins (45m+)
+            var ruins = ScriptableObject.CreateInstance<UndergroundLayer>();
+            ruins.layerName = "Ancient Ruins";
+            ruins.layerIndex = 5;
+            ruins.depthRangeMin = 45f;
+            ruins.depthRangeMax = 100f;
+            ruins.ambientColor = new Color(0.15f, 0.1f, 0.2f); // Eerie purple tint
+            ruins.fogColor = new Color(0.05f, 0.03f, 0.08f);
+            ruins.fogDensity = 0.06f;
+            ruins.lightIntensity = 0.25f;
+            ruins.hasSpecialEvent = true;
+            ruins.specialEventId = "ruins_discovered";
+            ruins.storyTriggerIds = new List<string> { "ancient_tablet", "keepers_message" };
+            ruins.resourceChances = new List<LayerResourceChance>
+            {
+                new LayerResourceChance { resourceType = ResourceType.AncientArtifact, spawnChance = 0.3f },
+                new LayerResourceChance { resourceType = ResourceType.Gold, spawnChance = 0.25f },
+                new LayerResourceChance { resourceType = ResourceType.Silver, spawnChance = 0.25f },
+                new LayerResourceChance { resourceType = ResourceType.IronOre, spawnChance = 0.2f }
+            };
+            layers.Add(ruins);
+
+            Debug.Log("[UndergroundLayerManager] Created 5 default underground layers");
+        }
+
+        private void OnDepthChanged(float newDepth)
+        {
+            UpdateCurrentLayer(newDepth);
+        }
+
+        private void UpdateCurrentLayer(float depth)
+        {
+            UndergroundLayer newLayer = GetLayerAtDepth(depth);
+
+            if (newLayer != null && newLayer != currentLayer)
+            {
+                UndergroundLayer previousLayer = currentLayer;
+                currentLayer = newLayer;
+
+                // Fire events
+                OnLayerEntered?.Invoke(currentLayer);
+
+                if (previousLayer != null)
+                {
+                    OnLayerTransition?.Invoke(previousLayer, currentLayer);
+                }
+
+                // Update audio
+                UpdateAmbientSound();
+
+                // Check story triggers
+                CheckStoryTriggers();
+
+                // Log transition
+                Debug.Log($"[UndergroundLayerManager] Entered {currentLayer.layerName} at depth {depth}m");
+            }
+        }
+
+        /// <summary>
+        /// Get the layer at a specific depth.
+        /// </summary>
+        public UndergroundLayer GetLayerAtDepth(float depth)
+        {
+            foreach (var layer in layers)
+            {
+                if (layer.ContainsDepth(depth))
+                {
+                    return layer;
+                }
+            }
+
+            // Return the deepest layer if beyond all ranges
+            if (layers.Count > 0)
+            {
+                return layers[layers.Count - 1];
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Get a layer by its index (1-5).
+        /// </summary>
+        public UndergroundLayer GetLayerByIndex(int index)
+        {
+            return layers.Find(l => l.layerIndex == index);
+        }
+
+        private void UpdateAmbientSound()
+        {
+            if (audioManager == null || currentLayer == null) return;
+
+            if (currentLayer.ambientSound != null)
+            {
+                // The AudioManager handles ambient sounds via PlayAmbient
+                // We need to integrate custom ambient clips
+                Debug.Log($"[UndergroundLayerManager] Would play ambient: {currentLayer.ambientSound.name}");
+            }
+
+            // Update ambient type based on layer
+            AmbientType ambientType = currentLayer.layerIndex switch
+            {
+                1 => AmbientType.Basement,
+                2 => AmbientType.Basement,
+                3 => AmbientType.Underground,
+                4 => AmbientType.Underground,
+                5 => AmbientType.Underground,
+                _ => AmbientType.Basement
+            };
+
+            audioManager.PlayAmbient(ambientType);
+        }
+
+        private void CheckStoryTriggers()
+        {
+            if (currentLayer == null || currentLayer.storyTriggerIds == null) return;
+
+            // Check if this layer has any story triggers
+            if (currentLayer.hasSpecialEvent && !string.IsNullOrEmpty(currentLayer.specialEventId))
+            {
+                Debug.Log($"[UndergroundLayerManager] Special event triggered: {currentLayer.specialEventId}");
+
+                // Fire special event for Ancient Ruins discovery
+                if (currentLayer.layerIndex == 5)
+                {
+                    depthManager?.OnAncientRuinsReached?.Invoke();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Get resource from current layer based on its spawn chances.
+        /// </summary>
+        public ResourceType GetResourceForCurrentLayer()
+        {
+            if (currentLayer == null)
+                return ResourceType.Dirt;
+
+            return currentLayer.GetRandomResource();
+        }
+
+        /// <summary>
+        /// Get the visual settings for the current layer.
+        /// </summary>
+        public LayerVisualSettings GetCurrentVisualSettings()
+        {
+            if (currentLayer == null)
+            {
+                return new LayerVisualSettings
+                {
+                    ambientColor = Color.white,
+                    fogColor = Color.gray,
+                    fogDensity = 0.01f,
+                    lightIntensity = 1f
+                };
+            }
+
+            return new LayerVisualSettings
+            {
+                ambientColor = currentLayer.ambientColor,
+                fogColor = currentLayer.fogColor,
+                fogDensity = currentLayer.fogDensity,
+                lightIntensity = currentLayer.lightIntensity
+            };
+        }
+    }
+
+    public struct LayerVisualSettings
+    {
+        public Color ambientColor;
+        public Color fogColor;
+        public float fogDensity;
+        public float lightIntensity;
+    }
+}

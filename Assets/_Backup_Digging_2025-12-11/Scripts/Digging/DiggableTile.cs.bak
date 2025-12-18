@@ -1,0 +1,52 @@
+using UnityEngine;
+
+namespace UnderTheFloor.Digging
+{
+    public class DiggableTile : MonoBehaviour
+    {
+        [SerializeField] private int depth = 0;
+        [SerializeField] private bool isDug = false;
+        [SerializeField] private GameObject dugVisual;
+        [SerializeField] private GameObject undugVisual;
+
+        [Header("Grid Integration")]
+        [SerializeField] private Vector3Int gridPosition;
+
+        public int Depth => depth;
+        public bool CanDig => !isDug;
+        public bool IsDug => isDug;
+        public Vector3Int GridPosition => gridPosition;
+
+        public void SetDepth(int newDepth)
+        {
+            depth = newDepth;
+        }
+
+        public void SetGridPosition(Vector3Int pos)
+        {
+            gridPosition = pos;
+        }
+
+        public void OnDug()
+        {
+            isDug = true;
+
+            if (undugVisual != null) undugVisual.SetActive(false);
+            if (dugVisual != null) dugVisual.SetActive(true);
+
+            // Notify grid manager
+            if (DigGridManager.Instance != null)
+            {
+                DigGridManager.Instance.DigTile(gridPosition.x, gridPosition.y, gridPosition.z);
+            }
+        }
+
+        public void Reset()
+        {
+            isDug = false;
+
+            if (undugVisual != null) undugVisual.SetActive(true);
+            if (dugVisual != null) dugVisual.SetActive(false);
+        }
+    }
+}

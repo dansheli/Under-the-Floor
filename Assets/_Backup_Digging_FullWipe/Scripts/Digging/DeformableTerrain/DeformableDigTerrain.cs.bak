@@ -1,0 +1,620 @@
+using UnityEngine;
+using UnderTheFloor.Managers;
+
+namespace UnderTheFloor.Digging
+{
+    /// <summary>
+    /// Type of diggable surface - affects depth tracking behavior.
+    /// </summary>
+    public enum DiggableType
+    {
+        Floor,  // Digging increases global depth
+        Wall    // Digging creates side tunnel, no depth change
+    }
+
+    /// <summary>
+    /// Interface for any surface that can be dug/deformed.
+    /// Implement this on both floor terrain and wall terrain.
+    /// </summary>
+    public interface IDiggable
+    {
+        /// <summary>
+        /// Apply a dig at the specified world position.
+        /// </summary>
+        /// <param name="worldHitPoint">World position where the dig occurs</param>
+        /// <param name="strength">Strength multiplier (1.0 = normal)</param>
+        /// <returns>Depth value (for floors) or 0 (for walls)</returns>
+        float ApplyDig(Vector3 worldHitPoint, float strength = 1f);
+
+        /// <summary>
+        /// Whether this diggable surface is initialized and ready.
+        /// </summary>
+        bool IsInitialized { get; }
+
+        /// <summary>
+        /// Type of diggable surface (floor or wall).
+        /// </summary>
+        DiggableType DiggableType { get; }
+    }
+
+    /// <summary>
+    /// A deformable terrain mesh for local point-based digging.
+    /// Creates a rectangular grid of vertices that can be deformed at specific hit points.
+    /// Each dig creates a crater at the hit location, not a global bowl.
+    /// </summary>
+    [RequireComponent(typeof(MeshFilter))]
+    [RequireComponent(typeof(MeshRenderer))]
+    [RequireComponent(typeof(MeshCollider))]
+    public class DeformableDigTerrain : MonoBehaviour, IDiggable
+    {
+        [Header("Diggable Type")]
+        [SerializeField] private DiggableType _diggableType = DiggableType.Floor;
+        public DiggableType DiggableType => _diggableType;
+
+        [Header("Terrain Size (match to floor hole)")]
+        [SerializeField] private float width = 6f;
+        [SerializeField] private float length = 6f;
+
+        [Header("Grid Resolution")]
+        [SerializeField] private int resolutionX = 64;
+        [SerializeField] private int resolutionZ = 64;
+
+        [Header("Dig Settings")]
+        [SerializeField] private float digRadius = 1.2f;
+        [SerializeField] private float digDepthPerHit = 0.25f;
+        [SerializeField] private float maxDepth = 50f;
+        [SerializeField] private float falloffSoftness = 0.5f;
+
+        [Header("Center Depth Sampling")]
+        [SerializeField] private float centerSampleRadius = 0.8f;
+
+        [Header("Visual")]
+        [SerializeField] private Color terrainColor = new Color(0.45f, 0.32f, 0.18f, 1f);
+        [SerializeField] private float noiseAmount = 0.02f;
+
+        [Header("Debug")]
+        #pragma warning disable CS0414 // Field assigned but never used (legacy code)
+        [SerializeField] private bool showDebugLogs = true;
+        #pragma warning restore CS0414
+
+        // Components
+        private MeshFilter _meshFilter;
+        private MeshRenderer _meshRenderer;
+        private MeshCollider _meshCollider;
+        private Mesh _mesh;
+
+        // Heightmap data
+        private float[,] _heightMap;
+        private Vector3[] _vertices;
+        private Vector3[] _normals;
+        private Vector2[] _uvs;
+        private int[] _triangles;
+
+        // State
+        private bool _isInitialized = false;
+        private float _originalY;
+        private int _totalDigs = 0;
+
+        // Static reference to the FLOOR terrain only (for depth tracking)
+        // Multiple DeformableDigTerrain instances CAN exist (floor, walls, etc.)
+        public static DeformableDigTerrain FloorInstance { get; private set; }
+
+        // Public accessors
+        public float Width => width;
+        public float Length => length;
+        public float DigRadius => digRadius;
+        public float MaxDepth => maxDepth;
+        public bool IsInitialized => _isInitialized;
+
+        private void Awake()
+        {
+            // Only set FloorInstance if this is a floor-type terrain (for depth tracking)
+            // Multiple terrains CAN exist - we don't destroy duplicates anymore
+            if (_diggableType == DiggableType.Floor && FloorInstance == null)
+            {
+                FloorInstance = this;
+                Debug.Log($"[DeformableDigTerrain] FloorInstance set to {gameObject.name}");
+            }
+            else
+            {
+                Debug.Log($"[DeformableDigTerrain] Instance created on {gameObject.name} (type={_diggableType})");
+            }
+
+            _meshFilter = GetComponent<MeshFilter>();
+            _meshRenderer = GetComponent<MeshRenderer>();
+            _meshCollider = GetComponent<MeshCollider>();
+        }
+
+        private void Start()
+        {
+            Initialize();
+        }
+
+        /// <summary>
+        /// Initialize the terrain mesh and heightmap.
+        /// </summary>
+        [ContextMenu("Initialize Terrain")]
+        public void Initialize()
+        {
+            if (_isInitialized)
+            {
+                Debug.Log("[DeformableDigTerrain] Already initialized.");
+                return;
+            }
+
+            _originalY = transform.position.y;
+
+            // Create heightmap (all zeros = flat)
+            _heightMap = new float[resolutionX + 1, resolutionZ + 1];
+
+            // Generate mesh
+            GenerateMesh();
+
+            // Setup material
+            SetupMaterial();
+
+            // Update collider
+            UpdateCollider();
+
+            _isInitialized = true;
+
+            Debug.Log($"[DeformableDigTerrain] === INITIALIZED (LOCAL DIGGING MODE) ===");
+            Debug.Log($"  Size: {width}x{length}");
+            Debug.Log($"  Resolution: {resolutionX}x{resolutionZ} ({(resolutionX + 1) * (resolutionZ + 1)} vertices)");
+            Debug.Log($"  Dig radius: {digRadius}, Depth per hit: {digDepthPerHit}");
+            Debug.Log($"  Position: {transform.position}");
+        }
+
+        /// <summary>
+        /// Generate the terrain mesh from heightmap data.
+        /// </summary>
+        private void GenerateMesh()
+        {
+            _mesh = new Mesh();
+            _mesh.name = "DeformableDigTerrainMesh";
+
+            int vertCountX = resolutionX + 1;
+            int vertCountZ = resolutionZ + 1;
+            int totalVerts = vertCountX * vertCountZ;
+
+            _vertices = new Vector3[totalVerts];
+            _normals = new Vector3[totalVerts];
+            _uvs = new Vector2[totalVerts];
+            _triangles = new int[resolutionX * resolutionZ * 6];
+
+            float halfWidth = width / 2f;
+            float halfLength = length / 2f;
+            float cellWidth = width / resolutionX;
+            float cellLength = length / resolutionZ;
+
+            // Generate vertices
+            int vertIndex = 0;
+            for (int z = 0; z <= resolutionZ; z++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    float xPos = -halfWidth + x * cellWidth;
+                    float zPos = -halfLength + z * cellLength;
+                    float yPos = _heightMap[x, z];
+
+                    // Add slight noise for organic look (only at init, not affecting gameplay)
+                    if (noiseAmount > 0 && _totalDigs == 0)
+                    {
+                        yPos += (Mathf.PerlinNoise(x * 0.5f, z * 0.5f) - 0.5f) * noiseAmount;
+                    }
+
+                    _vertices[vertIndex] = new Vector3(xPos, yPos, zPos);
+                    _uvs[vertIndex] = new Vector2((float)x / resolutionX, (float)z / resolutionZ);
+                    _normals[vertIndex] = Vector3.up;
+                    vertIndex++;
+                }
+            }
+
+            // Generate triangles
+            int triIndex = 0;
+            for (int z = 0; z < resolutionZ; z++)
+            {
+                for (int x = 0; x < resolutionX; x++)
+                {
+                    int bottomLeft = z * vertCountX + x;
+                    int bottomRight = bottomLeft + 1;
+                    int topLeft = bottomLeft + vertCountX;
+                    int topRight = topLeft + 1;
+
+                    // First triangle
+                    _triangles[triIndex++] = bottomLeft;
+                    _triangles[triIndex++] = topLeft;
+                    _triangles[triIndex++] = topRight;
+
+                    // Second triangle
+                    _triangles[triIndex++] = bottomLeft;
+                    _triangles[triIndex++] = topRight;
+                    _triangles[triIndex++] = bottomRight;
+                }
+            }
+
+            _mesh.vertices = _vertices;
+            _mesh.normals = _normals;
+            _mesh.uv = _uvs;
+            _mesh.triangles = _triangles;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+
+            _meshFilter.mesh = _mesh;
+        }
+
+        /// <summary>
+        /// Setup the material for the terrain.
+        /// </summary>
+        private void SetupMaterial()
+        {
+            if (_meshRenderer.sharedMaterial == null)
+            {
+                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+                if (shader == null) shader = Shader.Find("Standard");
+
+                Material mat = new Material(shader);
+                mat.color = terrainColor;
+                mat.SetColor("_BaseColor", terrainColor);
+                mat.SetFloat("_Smoothness", 0.1f);
+                _meshRenderer.material = mat;
+            }
+        }
+
+        /// <summary>
+        /// Apply a dig at the specified world position.
+        /// Creates a crater at that point with smooth falloff.
+        /// Returns the new depth at the center of the terrain.
+        /// </summary>
+        public float ApplyDig(Vector3 worldHitPoint, float strength = 1f)
+        {
+            if (!_isInitialized)
+            {
+                Debug.LogWarning("[DeformableDigTerrain] Not initialized!");
+                return 0f;
+            }
+
+            // === DETAILED DEBUG: Show world to local conversion ===
+            Vector3 localHit = transform.InverseTransformPoint(worldHitPoint);
+            string typeLabel = _diggableType == DiggableType.Floor ? "FLOOR" : "WALL";
+
+            Debug.Log($"[DeformableDigTerrain-{typeLabel}] ApplyDig on {gameObject.name}");
+            Debug.Log($"  World hit: {worldHitPoint}");
+            Debug.Log($"  Terrain pos: {transform.position}");
+            Debug.Log($"  Local hit: {localHit}");
+
+            // Convert to grid coordinates
+            float halfWidth = width / 2f;
+            float halfLength = length / 2f;
+            float cellWidth = width / resolutionX;
+            float cellLength = length / resolutionZ;
+
+            float gridXFloat = (localHit.x + halfWidth) / cellWidth;
+            float gridZFloat = (localHit.z + halfLength) / cellLength;
+
+            int centerX = Mathf.RoundToInt(gridXFloat);
+            int centerZ = Mathf.RoundToInt(gridZFloat);
+
+            // Clamp to valid range
+            centerX = Mathf.Clamp(centerX, 0, resolutionX);
+            centerZ = Mathf.Clamp(centerZ, 0, resolutionZ);
+
+            Debug.Log($"  Grid index: ({centerX}, {centerZ}) of ({resolutionX}, {resolutionZ})");
+
+            // Calculate radius in grid cells
+            float radiusInCellsX = digRadius / cellWidth;
+            float radiusInCellsZ = digRadius / cellLength;
+            int cellRadiusX = Mathf.CeilToInt(radiusInCellsX) + 1;
+            int cellRadiusZ = Mathf.CeilToInt(radiusInCellsZ) + 1;
+
+            int modifiedCount = 0;
+            float actualDigDepth = digDepthPerHit * strength;
+
+            // Apply deformation to vertices in radius
+            for (int z = centerZ - cellRadiusZ; z <= centerZ + cellRadiusZ; z++)
+            {
+                for (int x = centerX - cellRadiusX; x <= centerX + cellRadiusX; x++)
+                {
+                    // Bounds check
+                    if (x < 0 || x > resolutionX || z < 0 || z > resolutionZ)
+                        continue;
+
+                    // Calculate world distance from hit point
+                    float worldX = -halfWidth + x * cellWidth;
+                    float worldZ = -halfLength + z * cellLength;
+                    float dx = worldX - localHit.x;
+                    float dz = worldZ - localHit.z;
+                    float distance = Mathf.Sqrt(dx * dx + dz * dz);
+
+                    // Skip if outside dig radius
+                    if (distance > digRadius)
+                        continue;
+
+                    // Calculate falloff (smooth crater shape)
+                    float falloff = CalculateFalloff(distance, digRadius);
+
+                    // Apply depth change
+                    float depthChange = actualDigDepth * falloff;
+
+                    // Update heightmap (negative = down)
+                    float newHeight = _heightMap[x, z] - depthChange;
+                    newHeight = Mathf.Max(newHeight, -maxDepth);
+
+                    if (Mathf.Abs(_heightMap[x, z] - newHeight) > 0.001f)
+                    {
+                        _heightMap[x, z] = newHeight;
+                        modifiedCount++;
+                    }
+                }
+            }
+
+            _totalDigs++;
+
+            // Update mesh from heightmap
+            UpdateMeshFromHeightmap();
+
+            // Update collider
+            UpdateCollider();
+
+            // Calculate current depth at center
+            float centerDepth = CalculateCenterDepth();
+
+            Debug.Log($"  Modified: {modifiedCount} vertices, center depth: {centerDepth:F2}m, total digs: {_totalDigs}");
+
+            return centerDepth;
+        }
+
+        /// <summary>
+        /// Calculate smooth falloff for crater shape.
+        /// </summary>
+        private float CalculateFalloff(float distance, float radius)
+        {
+            // Inner radius where full dig depth applies
+            float innerRadius = radius * (1f - falloffSoftness);
+
+            if (distance <= innerRadius)
+            {
+                return 1f;
+            }
+            else if (distance < radius)
+            {
+                // Smooth falloff using smoothstep
+                float t = (distance - innerRadius) / (radius - innerRadius);
+                t = t * t * (3f - 2f * t); // smoothstep
+                return 1f - t;
+            }
+            else
+            {
+                return 0f;
+            }
+        }
+
+        /// <summary>
+        /// Update mesh vertices from heightmap.
+        /// </summary>
+        private void UpdateMeshFromHeightmap()
+        {
+            float halfWidth = width / 2f;
+            float halfLength = length / 2f;
+            float cellWidth = width / resolutionX;
+            float cellLength = length / resolutionZ;
+
+            int vertIndex = 0;
+            for (int z = 0; z <= resolutionZ; z++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    float xPos = -halfWidth + x * cellWidth;
+                    float zPos = -halfLength + z * cellLength;
+                    float yPos = _heightMap[x, z];
+
+                    _vertices[vertIndex] = new Vector3(xPos, yPos, zPos);
+                    vertIndex++;
+                }
+            }
+
+            _mesh.vertices = _vertices;
+            _mesh.RecalculateNormals();
+            _mesh.RecalculateBounds();
+        }
+
+        /// <summary>
+        /// Update the mesh collider to match the deformed mesh.
+        /// </summary>
+        public void UpdateCollider()
+        {
+            if (_meshCollider == null) return;
+
+            // Force collider update
+            _meshCollider.sharedMesh = null;
+            _meshCollider.sharedMesh = _mesh;
+        }
+
+        /// <summary>
+        /// Calculate the depth at the center of the terrain.
+        /// Samples average height in a small radius around center.
+        /// </summary>
+        public float CalculateCenterDepth()
+        {
+            if (!_isInitialized || _heightMap == null)
+                return 0f;
+
+            float cellWidth = width / resolutionX;
+            float cellLength = length / resolutionZ;
+            int centerX = resolutionX / 2;
+            int centerZ = resolutionZ / 2;
+
+            // Sample radius in cells
+            int sampleRadiusCellsX = Mathf.CeilToInt(centerSampleRadius / cellWidth);
+            int sampleRadiusCellsZ = Mathf.CeilToInt(centerSampleRadius / cellLength);
+
+            float totalHeight = 0f;
+            int sampleCount = 0;
+
+            for (int z = centerZ - sampleRadiusCellsZ; z <= centerZ + sampleRadiusCellsZ; z++)
+            {
+                for (int x = centerX - sampleRadiusCellsX; x <= centerX + sampleRadiusCellsX; x++)
+                {
+                    if (x >= 0 && x <= resolutionX && z >= 0 && z <= resolutionZ)
+                    {
+                        // Check if within circular radius
+                        float worldX = (x - centerX) * cellWidth;
+                        float worldZ = (z - centerZ) * cellLength;
+                        float dist = Mathf.Sqrt(worldX * worldX + worldZ * worldZ);
+
+                        if (dist <= centerSampleRadius)
+                        {
+                            totalHeight += _heightMap[x, z];
+                            sampleCount++;
+                        }
+                    }
+                }
+            }
+
+            if (sampleCount == 0)
+            {
+                return Mathf.Abs(_heightMap[centerX, centerZ]);
+            }
+
+            float avgHeight = totalHeight / sampleCount;
+            return Mathf.Abs(avgHeight); // Return positive depth value
+        }
+
+        /// <summary>
+        /// Get the lowest point in the heightmap (deepest dig).
+        /// </summary>
+        public float GetLowestHeight()
+        {
+            if (!_isInitialized) return 0f;
+
+            float lowest = 0f;
+            for (int z = 0; z <= resolutionZ; z++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    if (_heightMap[x, z] < lowest)
+                    {
+                        lowest = _heightMap[x, z];
+                    }
+                }
+            }
+            return lowest;
+        }
+
+        /// <summary>
+        /// Get height at a specific world position.
+        /// </summary>
+        public float GetHeightAtWorldPos(Vector3 worldPos)
+        {
+            if (!_isInitialized) return 0f;
+
+            Vector3 localPos = transform.InverseTransformPoint(worldPos);
+
+            float halfWidth = width / 2f;
+            float halfLength = length / 2f;
+            float cellWidth = width / resolutionX;
+            float cellLength = length / resolutionZ;
+
+            int x = Mathf.RoundToInt((localPos.x + halfWidth) / cellWidth);
+            int z = Mathf.RoundToInt((localPos.z + halfLength) / cellLength);
+
+            x = Mathf.Clamp(x, 0, resolutionX);
+            z = Mathf.Clamp(z, 0, resolutionZ);
+
+            return _heightMap[x, z];
+        }
+
+        /// <summary>
+        /// Reset terrain to flat.
+        /// </summary>
+        [ContextMenu("Reset Terrain")]
+        public void ResetTerrain()
+        {
+            if (!_isInitialized) return;
+
+            for (int z = 0; z <= resolutionZ; z++)
+            {
+                for (int x = 0; x <= resolutionX; x++)
+                {
+                    _heightMap[x, z] = 0f;
+                }
+            }
+
+            _totalDigs = 0;
+            UpdateMeshFromHeightmap();
+            UpdateCollider();
+
+            Debug.Log("[DeformableDigTerrain] Terrain reset to flat.");
+        }
+
+        /// <summary>
+        /// Set terrain size and reinitialize.
+        /// </summary>
+        public void SetSize(float newWidth, float newLength)
+        {
+            width = newWidth;
+            length = newLength;
+
+            _isInitialized = false;
+            Initialize();
+        }
+
+        /// <summary>
+        /// Set dig parameters.
+        /// </summary>
+        public void SetDigParameters(float radius, float depthPerHit)
+        {
+            digRadius = radius;
+            digDepthPerHit = depthPerHit;
+        }
+
+        private void OnDestroy()
+        {
+            if (FloorInstance == this)
+            {
+                FloorInstance = null;
+            }
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            // Draw terrain bounds
+            Vector3 center = transform.position;
+
+            Gizmos.color = Color.green;
+            Vector3 size = new Vector3(width, 0.1f, length);
+            Gizmos.DrawWireCube(center, size);
+
+            // Draw dig radius preview
+            Gizmos.color = Color.yellow;
+            DrawGizmoCircle(center, digRadius, 24);
+
+            // Draw center sample area
+            Gizmos.color = Color.cyan;
+            DrawGizmoCircle(center, centerSampleRadius, 16);
+
+            // Draw current depth at center
+            if (_isInitialized)
+            {
+                float depth = CalculateCenterDepth();
+                Gizmos.color = Color.red;
+                Gizmos.DrawLine(center, center + Vector3.down * depth);
+                Gizmos.DrawWireSphere(center + Vector3.down * depth, 0.2f);
+            }
+        }
+
+        private void DrawGizmoCircle(Vector3 center, float radius, int segments)
+        {
+            float angleStep = 360f / segments;
+            Vector3 prevPoint = center + new Vector3(radius, 0, 0);
+
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = i * angleStep * Mathf.Deg2Rad;
+                Vector3 nextPoint = center + new Vector3(Mathf.Cos(angle) * radius, 0, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prevPoint, nextPoint);
+                prevPoint = nextPoint;
+            }
+        }
+    }
+}
